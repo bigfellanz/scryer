@@ -230,17 +230,23 @@ pub struct GatewayListItemResolver<L> {
     )>,
 }
 
+/// One title to find in the local libraries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListTitleLookup {
+    pub kind: MediaFacet,
+    /// The library whose title wins when several libraries hold a match.
+    pub preferred_library_id: Option<String>,
+    pub external_ids: Vec<ExternalId>,
+}
+
 /// Finds a library title of a kind by external ids, in any library.
 #[async_trait]
 pub trait ListLibraryLookup: Send + Sync {
-    async fn find_title(&self, kind: &MediaFacet, ids: &[ExternalId]) -> AppResult<Option<String>>;
-    async fn find_titles(
-        &self,
-        targets: &[(MediaFacet, Vec<ExternalId>)],
-    ) -> AppResult<Vec<Option<String>>> {
+    async fn find_title(&self, target: &ListTitleLookup) -> AppResult<Option<String>>;
+    async fn find_titles(&self, targets: &[ListTitleLookup]) -> AppResult<Vec<Option<String>>> {
         let mut found = Vec::with_capacity(targets.len());
-        for (kind, ids) in targets {
-            found.push(self.find_title(kind, ids).await?);
+        for target in targets {
+            found.push(self.find_title(target).await?);
         }
         Ok(found)
     }
@@ -508,7 +514,11 @@ impl<L: ListLibraryLookup> ListItemResolver for GatewayListItemResolver<L> {
                 }
             }
             title_positions.push(position);
-            title_targets.push((input.kind.clone(), output.external_ids.clone()));
+            title_targets.push(ListTitleLookup {
+                kind: input.kind.clone(),
+                preferred_library_id: input.library_id.clone(),
+                external_ids: output.external_ids.clone(),
+            });
         }
         if !title_targets.is_empty() {
             let found = self.library.find_titles(&title_targets).await?;

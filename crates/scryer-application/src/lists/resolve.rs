@@ -16,6 +16,8 @@ use crate::AppResult;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolveInput {
     pub kind: MediaFacet,
+    /// The library the list adds titles of this kind to.
+    pub library_id: Option<String>,
     pub external_ids: Vec<ExternalId>,
 }
 
@@ -29,8 +31,9 @@ pub struct ResolveOutput {
     pub smg_title_id: Option<i64>,
     /// Ids the gateway knows for the title, merged into the item's own.
     pub external_ids: Vec<ExternalId>,
-    /// The library title already carrying one of the item's ids, in any
-    /// library of the item's kind.
+    /// The library title already carrying one of the item's ids. A title in
+    /// the library the list adds to wins over one in another library of the
+    /// item's kind.
     pub library_title_id: Option<String>,
 }
 
@@ -186,10 +189,14 @@ pub async fn resolve_items(
         .filter_map(|(index, item)| {
             let kind = item.kind.clone()?;
             (!item.external_ids.is_empty()).then(|| {
+                let library_id = subscription
+                    .route_for(kind.clone())
+                    .map(|route| route.library_id.clone());
                 (
                     index,
                     ResolveInput {
                         kind,
+                        library_id,
                         external_ids: item.external_ids.clone(),
                     },
                 )

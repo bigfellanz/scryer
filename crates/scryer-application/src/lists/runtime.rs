@@ -18,7 +18,9 @@ use scryer_domain::{
 
 use super::act::{AddedTitle, ListActions};
 use super::fetch::ListFailure;
-use super::gateway::{GatewayListChartSource, GatewayListItemResolver, ListLibraryLookup};
+use super::gateway::{
+    GatewayListChartSource, GatewayListItemResolver, ListLibraryLookup, ListTitleLookup,
+};
 use super::rejection::remember_rejected_request;
 use super::resolve::ResolvedItem;
 use super::route_options::{route_monitor_type, route_title_options};
@@ -831,18 +833,17 @@ impl ListLibraryLookup for AppListLibraryLookup<'_> {
         Ok(result)
     }
 
-    async fn find_title(&self, kind: &MediaFacet, ids: &[ExternalId]) -> AppResult<Option<String>> {
+    async fn find_title(&self, target: &ListTitleLookup) -> AppResult<Option<String>> {
         Ok(self
-            .find_titles(&[(kind.clone(), ids.to_vec())])
+            .find_titles(std::slice::from_ref(target))
             .await?
             .remove(0))
     }
 
-    async fn find_titles(
-        &self,
-        targets: &[(MediaFacet, Vec<ExternalId>)],
-    ) -> AppResult<Vec<Option<String>>> {
-        let mut found = vec![None; targets.len()];
+    async fn find_titles(&self, targets: &[ListTitleLookup]) -> AppResult<Vec<Option<String>>> {
+        // Ordered so a title in the preferred library sorts first, then the
+        // smallest id.
+        let mut found: Vec<Option<(bool, String)>> = vec![None; targets.len()];
         for (batch, targets) in targets
             .chunks(super::gateway::RESOLVE_TITLES_BATCH)
             .enumerate()
@@ -850,12 +851,15 @@ impl ListLibraryLookup for AppListLibraryLookup<'_> {
             let lookups = targets
                 .iter()
                 .enumerate()
-                .flat_map(|(index, (_, ids))| {
-                    ids.iter().map(move |id| crate::TitleExternalIdLookup {
-                        lookup_index: index,
-                        source: id.source.clone(),
-                        external_id: id.value.clone(),
-                    })
+                .flat_map(|(index, target)| {
+                    target
+                        .external_ids
+                        .iter()
+                        .map(move |id| crate::TitleExternalIdLookup {
+                            lookup_index: index,
+                            source: id.source.clone(),
+                            external_id: id.value.clone(),
+                        })
                 })
                 .collect::<Vec<_>>();
             for entry in self
@@ -866,19 +870,27 @@ impl ListLibraryLookup for AppListLibraryLookup<'_> {
                 .list_by_external_id_lookups(&lookups)
                 .await?
             {
-                let Some((kind, _)) = targets.get(entry.lookup_index) else {
+                let Some(target) = targets.get(entry.lookup_index) else {
                     return Err(AppError::Repository("invalid library lookup index".into()));
                 };
-                if &entry.title.facet == kind {
+                if entry.title.facet == target.kind {
+                    let in_other_library = target
+                        .preferred_library_id
+                        .as_ref()
+                        .is_some_and(|library_id| library_id != &entry.title.library_id);
+                    let candidate = (in_other_library, entry.title.id);
                     let slot = &mut found
                         [batch * super::gateway::RESOLVE_TITLES_BATCH + entry.lookup_index];
-                    if slot.as_ref().is_none_or(|id: &String| id > &entry.title.id) {
-                        *slot = Some(entry.title.id);
+                    if slot.as_ref().is_none_or(|best| best > &candidate) {
+                        *slot = Some(candidate);
                     }
                 }
             }
         }
-        Ok(found)
+        Ok(found
+            .into_iter()
+            .map(|best| best.map(|(_, title_id)| title_id))
+            .collect())
     }
 }
 
