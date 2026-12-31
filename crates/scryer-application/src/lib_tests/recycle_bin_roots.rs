@@ -3662,6 +3662,144 @@ async fn a_library_link_never_replaces_what_its_recycle_entry_holds() {
     assert_eq!(fixture.recycled_links(), [other]);
 }
 
+/// The entry records what the link names. A link it does not record is not
+/// moved into it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_its_recycle_entry_does_not_record_is_kept() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+    let manifest = config
+        .base_path
+        .join(&prepared.entry_id)
+        .join("manifest.json");
+    let recorded = std::fs::read_to_string(&manifest).unwrap();
+    let copy = fixture.copy.to_string_lossy().to_string();
+    let other = fixture.download_dir.join("synthetic-other.mkv");
+    assert!(recorded.contains(&copy));
+    std::fs::write(&manifest, recorded.replace(&copy, &other.to_string_lossy())).unwrap();
+
+    let refused = crate::recycle_bin::execute_reviewed_link_recycle(
+        &config,
+        &fixture.library_file,
+        &prepared,
+        &issue.file_version,
+    )
+    .await
+    .expect_err("the entry records another link");
+
+    assert_eq!(
+        refused.reason(),
+        Some(crate::delete_refusal::DeleteRefusal::PreviewStale.code()),
+        "{refused:?}"
+    );
+    assert!(fixture.recycled_links().is_empty());
+    fixture.assert_link_and_target_kept();
+}
+
+/// A link that was swapped just before the move is found in the bin and put
+/// back.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_swapped_during_its_recycle_is_put_back() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+    let other = fixture.download_dir.join("synthetic-other.mkv");
+    std::fs::remove_file(&fixture.library_file).unwrap();
+    link(&other, Path::new(&prepared.recycled_path));
+
+    let refused = crate::recycle_bin::settle_moved_link(
+        &config,
+        &fixture.library_file,
+        &prepared,
+        &issue.file_version,
+    )
+    .await
+    .expect_err("another link was moved");
+
+    assert_eq!(
+        refused.reason(),
+        Some(crate::delete_refusal::DeleteRefusal::PreviewStale.code()),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_link(&fixture.library_file).unwrap(), other);
+    assert!(fixture.recycled_links().is_empty());
+    fixture.assert_target_kept();
+}
+
+/// When something else took the name meanwhile, it is left alone: the moved
+/// link stays in the bin, and its entry records what that link names.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_swapped_library_link_never_replaces_what_took_its_name() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+    let other = fixture.download_dir.join("synthetic-other.mkv");
+    std::fs::remove_file(&fixture.library_file).unwrap();
+    std::fs::write(&fixture.library_file, "synthetic newcomer").unwrap();
+    link(&other, Path::new(&prepared.recycled_path));
+
+    crate::recycle_bin::settle_moved_link(
+        &config,
+        &fixture.library_file,
+        &prepared,
+        &issue.file_version,
+    )
+    .await
+    .expect_err("another link was moved");
+
+    assert_eq!(
+        std::fs::read_to_string(&fixture.library_file).unwrap(),
+        "synthetic newcomer"
+    );
+    assert_eq!(fixture.recycled_links(), [other.clone()]);
+    let manifest = config
+        .base_path
+        .join(&prepared.entry_id)
+        .join("manifest.json");
+    assert!(
+        std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains(&*other.to_string_lossy())
+    );
+    crate::recycle_bin::recover_reviewed_recycle(&config, &issue, &prepared, None)
+        .await
+        .expect_err("the link in the bin is still not the reported one");
+    fixture.assert_target_kept();
+}
+
+/// The file behind a link has to have the reported size when the link is
+/// removed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_to_a_file_of_another_size_is_not_removed() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let preview = app
+        .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
+        .await
+        .unwrap();
+    let mut issue = fixture.linked_file_issue(&file).await;
+    issue.content.size_bytes += 1;
+
+    app.remove_reviewed_media_file(&issue, &file, &confirming(preview), None)
+        .await
+        .expect_err("the file has another size than the reported one");
+
+    assert!(fixture.recycled_links().is_empty());
+    fixture.assert_link_and_target_kept();
+}
+
 /// A link with a relative target keeps its text in the bin and is restored
 /// with it.
 #[cfg(unix)]

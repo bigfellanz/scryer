@@ -967,11 +967,9 @@ impl AppUseCase {
         actor: &User,
         file_id: &str,
     ) -> AppResult<DeletePreview> {
-        let (mut preview, _) = self
-            .media_file_preview_with_context(actor, file_id, MediaFileDeleteOrigin::SingleFile)
-            .await?;
-        preview.linked_film = self.linked_film_file_preview(actor, file_id, true).await?;
-        Ok(preview)
+        self.media_file_preview_with_context(actor, file_id, MediaFileDeleteOrigin::SingleFile)
+            .await
+            .map(|(preview, _)| preview)
     }
 
     /// The preview the single-file delete dialog confirms with a
@@ -2031,7 +2029,9 @@ impl AppUseCase {
                 None => return Err(Self::hardlinked_file_refusal()),
             }
         };
-        if !crate::location::resolution::version_still_holds(&version, &issue.file_version) {
+        if !crate::location::resolution::version_still_holds(&version, &issue.file_version)
+            || (is_link && !mark.is_len(issue.content.size_bytes))
+        {
             return Err(changed());
         }
         // The inspection refuses every link on the way, so the reviewed link

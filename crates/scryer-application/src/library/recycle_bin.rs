@@ -1267,6 +1267,7 @@ pub(crate) async fn execute_reviewed_link_recycle(
     let (_, payload, manifest) = pending_conflict_recycle(config, source, prepared).await?;
     if manifest.link_target.is_none()
         || !source_version_matches(source, expected_source_version).await?
+        || !holds_reviewed_link(&manifest, source, expected_source_version).await?
     {
         return Err(stale("the reviewed link changed; it was kept"));
     }
@@ -1289,15 +1290,52 @@ pub(crate) async fn execute_reviewed_link_recycle(
             ));
         }
     }
-    let committed = match holds_reviewed_link(&manifest, &payload, expected_source_version).await {
+    settle_moved_link(config, source, prepared, expected_source_version).await
+}
+
+/// Commit the recycle of the link just moved into its entry, or put back
+/// what was moved when it is not the reviewed link. The name it had may be
+/// taken by now: then it stays in the bin and nothing is written over.
+pub(crate) async fn settle_moved_link(
+    config: &RecycleBinConfig,
+    source: &Path,
+    prepared: &PreparedRecycleFile,
+    expected_source_version: &str,
+) -> AppResult<()> {
+    let disk = Disk::process();
+    let entry = config.base_path.join(&prepared.entry_id);
+    let payload = crate::stored_paths::stored_path_to_path_buf(&prepared.recycled_path);
+    let manifest = read_manifest(&entry).await;
+    let held = match &manifest {
+        Ok(Some(manifest)) => {
+            holds_reviewed_link(manifest, &payload, expected_source_version).await
+        }
+        Ok(None) => Ok(false),
+        Err(error) => Err(AppError::Repository(error.to_string())),
+    };
+    let committed = match held {
         Ok(true) => finish_conflict_recycle(config, prepared).await,
-        Ok(false) => Err(stale("the link changed during the recycle move")),
+        Ok(false) => Err(AppError::validation_refused(
+            crate::delete_refusal::DeleteRefusal::PreviewStale,
+            "the link changed during the recycle move",
+        )),
         Err(error) => Err(error),
     };
     let Err(error) = committed else {
         return Ok(());
     };
-    let kept = match disk.move_onto_free_name(&payload, source).await {
+    let put_back = disk.move_onto_free_name(&payload, source).await;
+    if !matches!(put_back, Ok(FreeNameMove::Moved))
+        && let Ok(Some(mut manifest)) = manifest
+        && let Ok(target) = disk.read_link(&payload).await
+    {
+        // The entry keeps this link, so it has to record what this link names.
+        manifest.link_target = Some(crate::stored_paths::path_to_stored_string(&target));
+        if let Err(error) = write_manifest(&entry, &manifest).await {
+            warn!(%error, "the recycle entry does not record the link it keeps");
+        }
+    }
+    let kept = match put_back {
         Ok(FreeNameMove::Moved) => "the link was put back".to_string(),
         Ok(FreeNameMove::NotOffered) => {
             "it could not be put back and is kept in the recycle bin".to_string()
@@ -1308,8 +1346,18 @@ pub(crate) async fn execute_reviewed_link_recycle(
         ),
     };
     Err(match error {
-        AppError::Repository(detail) => AppError::Repository(format!("{detail}; {kept}")),
-        error => stale(&format!("{error}; {kept}")),
+        AppError::ValidationRefused {
+            message,
+            reason,
+            facts,
+            diagnostics,
+        } => AppError::ValidationRefused {
+            message: format!("{message}; {kept}"),
+            reason,
+            facts,
+            diagnostics,
+        },
+        error => AppError::Repository(format!("{error}; {kept}")),
     })
 }
 
