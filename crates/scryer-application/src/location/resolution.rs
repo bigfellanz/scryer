@@ -991,10 +991,7 @@ pub async fn file_version(path: &Path) -> AppResult<String> {
         let modified = mark
             .modified()
             .ok_or_else(|| std::io::Error::other("modification time unavailable"));
-        return Ok(format!(
-            "symlink:{}:{modified:?}",
-            path_to_stored_string(&target)
-        ));
+        return Ok(format!("{}{modified:?}", link_version_start(&target)));
     }
     file_version_of(path, &mark)
 }
@@ -1023,6 +1020,56 @@ pub(crate) async fn regular_file_snapshot(path: &Path) -> AppResult<(String, cra
         .map_err(|reading| file_error(path, reading.absence()))?;
     let version = file_version_of(path, &mark)?;
     Ok((version, mark))
+}
+
+/// What a link's stored version begins with: everything but its time.
+fn link_version_start(target: &Path) -> String {
+    format!("symlink:{}:", path_to_stored_string(target))
+}
+
+/// Whether `version` is the stored version of a link with `target`'s text.
+/// Its time is set aside: a link made again in the recycle bin has its own.
+pub(crate) fn is_version_of_link_to(version: &str, target: &Path) -> bool {
+    version.starts_with(&link_version_start(target))
+}
+
+/// What a reviewed library file reads as: a regular file, or a link to one.
+pub(crate) struct LibraryFileSnapshot {
+    /// The version of the entry itself, as [`file_version`] writes it.
+    pub(crate) version: String,
+    /// The file's own facts: for a link, those of the file it names.
+    pub(crate) mark: crate::disk::Mark,
+    pub(crate) is_link: bool,
+}
+
+/// Read a library file that may be a link to its media, as links into a
+/// download client's own mount are. A link counts only while it names a
+/// regular file; a dead link and a link to a folder are refused.
+///
+/// Probes: one read of the name; for a link, [`file_version`]'s and one more
+/// of the file it names.
+pub(crate) async fn library_file_snapshot(path: &Path) -> AppResult<LibraryFileSnapshot> {
+    let disk = Disk::process();
+    let unread = |reading: PathReading| file_error(path, reading.absence());
+    let mark = disk.fingerprint(path).await.map_err(unread)?;
+    if mark.kind() != Some(crate::disk::EntryKind::Symlink) {
+        let version = file_version_of(path, &mark)?;
+        return Ok(LibraryFileSnapshot {
+            version,
+            mark,
+            is_link: false,
+        });
+    }
+    let version = file_version(path).await?;
+    let mark = disk.fingerprint_followed(path).await.map_err(unread)?;
+    if mark.kind() != Some(crate::disk::EntryKind::File) {
+        return Err(file_error(path, "not a link to a regular file"));
+    }
+    Ok(LibraryFileSnapshot {
+        version,
+        mark,
+        is_link: true,
+    })
 }
 
 /// A regular file's stored version from the disk service's read of it.

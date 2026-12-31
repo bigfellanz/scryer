@@ -967,22 +967,25 @@ impl AppUseCase {
                 "could not verify the selected media file identity",
             )
         };
-        let (before, mark) = crate::location::resolution::regular_file_snapshot(&path)
+        let before = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
+        let mark = before.mark;
         if !u64::try_from(file.size_bytes).is_ok_and(|size| mark.is_len(size)) {
             return Err(changed());
         }
         let proof = crate::fs_integrity::recorded_content_proof_async(&path)
             .await
             .map_err(|_| changed())?;
-        let (after, _) = crate::location::resolution::regular_file_snapshot(&path)
+        let after = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
-        if !Disk::process().version_holds(&after, &before) || !mark.is_len(proof.size_bytes) {
+        if !Disk::process().version_holds(&after.version, &before.version)
+            || !mark.is_len(proof.size_bytes)
+        {
             return Err(changed());
         }
-        Ok((before, proof))
+        Ok((before.version, proof))
     }
 
     /// The reported file's version, read before and after the disk service
@@ -1002,9 +1005,10 @@ impl AppUseCase {
                 "the reported media file identity changed before approval",
             )
         };
-        let (before, mark) = crate::location::resolution::regular_file_snapshot(&path)
+        let before = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
+        let mark = before.mark;
         if !u64::try_from(file.size_bytes).is_ok_and(|size| mark.is_len(size))
             || !mark.is_len(issue.content.size_bytes)
         {
@@ -1017,13 +1021,13 @@ impl AppUseCase {
         {
             return Err(changed());
         }
-        let (after, _) = crate::location::resolution::regular_file_snapshot(&path)
+        let after = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
-        if !Disk::process().version_holds(&after, &before) {
+        if !Disk::process().version_holds(&after.version, &before.version) {
             return Err(changed());
         }
-        Ok(before)
+        Ok(before.version)
     }
 
     /// Prove the reported file is still the one reported, in the same place
@@ -1273,12 +1277,17 @@ impl AppUseCase {
         Self::require_media_issue_recyclable()?;
         let path = crate::stored_paths::stored_path_to_path_buf(&issue.file_path_snapshot);
         crate::fs_safety::refuse_uncounted_links(&path).await?;
-        let (_, library_mark) = crate::location::resolution::regular_file_snapshot(&path).await?;
-        let copy = self
-            .media_issue_download_copy(issue, Some(&library_mark))
-            .await?;
+        let library_file = crate::location::resolution::library_file_snapshot(&path).await?;
+        // Only the link is removed. The file it names is never offered with
+        // it, and the names that file has do not matter.
+        let copy = if library_file.is_link {
+            None
+        } else {
+            self.media_issue_download_copy(issue, Some(&library_file.mark))
+                .await?
+        };
         let linked = copy.as_ref().is_some_and(|copy| copy.linked);
-        if !library_mark.has_one_name() && !linked {
+        if !library_file.is_link && !library_file.mark.has_one_name() && !linked {
             return Err(Self::hardlinked_file_refusal());
         }
         let preview = self
@@ -1305,6 +1314,9 @@ impl AppUseCase {
             ));
         }
         let permanent = !config.enabled;
+        if permanent && library_file.is_link {
+            return Err(crate::recycle_bin::link_without_bin_refusal(&path));
+        }
         if permanent {
             fingerprint.push_str(PERMANENT_FINGERPRINT_SUFFIX);
         }

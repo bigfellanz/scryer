@@ -3217,6 +3217,85 @@ impl DownloadCopyFixture {
         issue
     }
 
+    /// Make the library file a link to the download copy, and return its
+    /// catalogued row.
+    #[cfg(unix)]
+    async fn symlink_library_file(&self) -> crate::TitleMediaFile {
+        std::fs::remove_file(&self.library_file).unwrap();
+        link(&self.copy, &self.library_file);
+        let media_files = &self.title.app.services.library.media_files;
+        let file_id = media_files
+            .insert_media_file(&InsertMediaFileInput {
+                title_id: self.title.kept.id.clone(),
+                file_path: self.library_file.to_string_lossy().into_owned(),
+                size_bytes: "synthetic reported content".len() as i64,
+                role: MediaFileRole::Primary,
+                ..Default::default()
+            })
+            .await
+            .expect("catalog the linked file");
+        media_files
+            .get_media_file_by_id(&file_id)
+            .await
+            .unwrap()
+            .expect("the catalogued file")
+    }
+
+    /// The report filed against the linked `file`.
+    #[cfg(unix)]
+    async fn linked_file_issue(&self, file: &crate::TitleMediaFile) -> scryer_domain::MediaIssue {
+        let (file_version, proof) = self
+            .app(None)
+            .inspect_media_issue_file(file)
+            .await
+            .expect("a link to a readable file is inspected");
+        let mut issue = self.issue.clone();
+        issue.media_file_id = file.id.clone();
+        issue.file_version = file_version;
+        issue.content = crate::media_issues::content_identity(&proof);
+        issue
+    }
+
+    /// The library link still names the download copy, whose bytes and
+    /// neighbours are as they were.
+    #[cfg(unix)]
+    fn assert_link_and_target_kept(&self) {
+        assert_eq!(std::fs::read_link(&self.library_file).unwrap(), self.copy);
+        self.assert_target_kept();
+    }
+
+    #[cfg(unix)]
+    fn assert_target_kept(&self) {
+        assert_eq!(
+            std::fs::read_to_string(&self.copy).unwrap(),
+            "synthetic reported content"
+        );
+        assert!(!std::fs::symlink_metadata(&self.copy).unwrap().is_symlink());
+        self.assert_neighbours_kept();
+    }
+
+    /// What every link in the bin names.
+    #[cfg(unix)]
+    fn recycled_links(&self) -> Vec<PathBuf> {
+        let mut links = Vec::new();
+        let mut folders = vec![self.bin()];
+        while let Some(folder) = folders.pop() {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_symlink() {
+                    links.push(std::fs::read_link(entry.path()).unwrap());
+                } else if kind.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        links
+    }
+
     fn bin(&self) -> PathBuf {
         self.title.fixture.root_a().join(".scryer-recycle")
     }
@@ -3282,6 +3361,204 @@ async fn recycle_reported_name(
     )
     .await?;
     Ok(receipt)
+}
+
+#[cfg(unix)]
+fn confirming(
+    preview: crate::media_issues::MediaIssueRecyclePreview,
+) -> crate::DeleteExecutionConfirmation {
+    crate::DeleteExecutionConfirmation {
+        preview_fingerprint: preview.preview.fingerprint,
+        typed_confirmation: None,
+    }
+}
+
+/// Reserve the bin entry of a reported library link.
+#[cfg(unix)]
+async fn prepare_link_recycle(
+    app: &AppUseCase,
+    issue: &scryer_domain::MediaIssue,
+) -> (
+    crate::recycle_bin::RecycleBinConfig,
+    crate::recycle_bin::PreparedRecycleFile,
+) {
+    let (config, root) = app.media_issue_bin_config(issue).await.unwrap();
+    let mut manifest = crate::recycle_bin::RecycleManifest::pending_upgrade(
+        issue.file_path_snapshot.clone(),
+        issue.media_file_id.clone(),
+        issue.content.size_bytes,
+        issue.title_id.clone(),
+        Some(root.to_string_lossy().to_string()),
+    );
+    manifest.source_operation_id = Some(issue.id.clone());
+    let path = PathBuf::from(&issue.file_path_snapshot);
+    let prepared = crate::recycle_bin::prepare_reviewed_recycle(&config, &path, manifest)
+        .await
+        .unwrap();
+    (config, prepared)
+}
+
+/// A library file that is a link, as a client that streams its downloads
+/// leaves them, is marked bad like any other: the link goes to the bin and
+/// the file it names stays where it is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_library_file_marked_bad_loses_only_its_link() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+
+    let preview = app
+        .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
+        .await
+        .expect("a link to a readable file can be marked bad");
+    assert!(!preview.permanent);
+    assert_eq!(preview.preview.total_file_count, 1);
+    assert_eq!(
+        preview.preview.sample_paths,
+        [fixture.library_file.display().to_string()],
+        "the file the link names is not offered"
+    );
+    fixture.assert_link_and_target_kept();
+
+    let issue = fixture.linked_file_issue(&file).await;
+    app.remove_reviewed_media_file(&issue, &file, &confirming(preview), None)
+        .await
+        .expect("the reviewed link is recycled");
+
+    assert!(std::fs::symlink_metadata(&fixture.library_file).is_err());
+    assert_eq!(fixture.recycled_links(), [fixture.copy.clone()]);
+    fixture.assert_target_kept();
+}
+
+/// With the recycle bin off nothing could bring the link back, so it is
+/// refused before anything is confirmed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_library_file_is_not_marked_bad_without_a_bin() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+
+    fixture
+        .app_without_bin()
+        .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
+        .await
+        .expect_err("a link is not deleted for good");
+
+    fixture.assert_link_and_target_kept();
+}
+
+/// A link that names nothing has no content to report.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_to_a_missing_file_is_not_marked_bad() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    std::fs::remove_file(&fixture.copy).unwrap();
+
+    fixture
+        .app(None)
+        .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
+        .await
+        .expect_err("nothing can be read behind the link");
+
+    assert_eq!(
+        std::fs::read_link(&fixture.library_file).unwrap(),
+        fixture.copy
+    );
+    assert!(fixture.recycled_links().is_empty());
+    fixture.assert_neighbours_kept();
+}
+
+/// A link that names another file since it was reviewed is kept, and the
+/// link already placed in the bin for it is taken back out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_that_names_another_file_since_its_review_is_kept() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+
+    let replacement = fixture.download_dir.join("synthetic-replacement.mkv");
+    std::fs::write(&replacement, "synthetic replacement").unwrap();
+    std::fs::remove_file(&fixture.library_file).unwrap();
+    link(&replacement, &fixture.library_file);
+
+    crate::recycle_bin::execute_reviewed_link_recycle(
+        &config,
+        &fixture.library_file,
+        &prepared,
+        &issue.file_version,
+    )
+    .await
+    .expect_err("the link is not the one that was reviewed");
+
+    assert_eq!(
+        std::fs::read_link(&fixture.library_file).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        std::fs::read_to_string(&replacement).unwrap(),
+        "synthetic replacement"
+    );
+    assert!(fixture.recycled_links().is_empty());
+    fixture.assert_target_kept();
+}
+
+/// A recycle that stopped with the link in the bin and in the library is
+/// finished by running it again; one that stopped after the library link was
+/// gone is finished from its receipt.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interrupted_library_link_recycle_is_finished_by_the_retry() {
+    for library_link_removed in [false, true] {
+        let fixture = DownloadCopyFixture::new().await;
+        let file = fixture.symlink_library_file().await;
+        let app = fixture.app(None);
+        let issue = fixture.linked_file_issue(&file).await;
+        let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+        let payload = PathBuf::from(&prepared.recycled_path);
+        link(&fixture.copy, &payload);
+
+        if library_link_removed {
+            std::fs::remove_file(&fixture.library_file).unwrap();
+            crate::recycle_bin::recover_reviewed_recycle(&config, &issue, &prepared, None)
+                .await
+                .expect("the link in the bin is the reported one");
+        } else {
+            crate::recycle_bin::execute_reviewed_link_recycle(
+                &config,
+                &fixture.library_file,
+                &prepared,
+                &issue.file_version,
+            )
+            .await
+            .expect("the retry takes the link already in the bin");
+        }
+
+        assert!(std::fs::symlink_metadata(&fixture.library_file).is_err());
+        assert_eq!(fixture.recycled_links(), [fixture.copy.clone()]);
+        fixture.assert_target_kept();
+    }
+}
+
+/// The step that moves files into the bin still refuses a link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_is_not_moved_as_if_it_were_a_file() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+
+    recycle_reported_name(&app, &issue, None)
+        .await
+        .expect_err("a link has its own step");
+
+    fixture.assert_link_and_target_kept();
+    assert!(fixture.recycled_links().is_empty());
 }
 
 fn separate(version: &str) -> crate::media_issues::ConfirmedDownloadCopy<'_> {
