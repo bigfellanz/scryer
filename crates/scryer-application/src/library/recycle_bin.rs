@@ -1322,8 +1322,10 @@ async fn holds_reviewed_link(
 ) -> AppResult<bool> {
     let held = Disk::process().read_link(payload).await;
     let held = held.map_err(repository)?;
-    Ok(manifest.link_target_path().as_deref() == Some(held.as_path())
-        && source_version_matches(payload, reviewed_version).await?)
+    Ok(
+        manifest.link_target_path().as_deref() == Some(held.as_path())
+            && source_version_matches(payload, reviewed_version).await?,
+    )
 }
 
 async fn reviewed_recycle_identity_matches(
