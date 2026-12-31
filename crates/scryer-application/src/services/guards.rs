@@ -445,6 +445,15 @@ impl DownloadSubmissionGuardTable {
         self.acquire_key(title_id.to_string()).await
     }
 
+    /// Serialize the grabs that adopt one client job, so two titles cannot both
+    /// find it unowned. Taken after the title's own lock, never before it.
+    pub(crate) async fn acquire_download(
+        &self,
+        download_id: &scryer_domain::download_identity::DownloadId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.acquire_key(format!("download:{download_id}")).await
+    }
+
     /// Test seam: rewrite the facet every accepted claim was submitted under.
     #[cfg(test)]
     pub(crate) fn set_accepted_facets_for_tests(&self, facet: &str) {

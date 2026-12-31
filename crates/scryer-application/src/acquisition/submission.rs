@@ -280,18 +280,24 @@ impl AppUseCase {
         stub_adoption: ObservationStubAdoption,
     ) -> AppResult<CanonicalDownloadSubmissionOutcome> {
         let title_id = request.title.id.as_str();
+        let _download_guard = self
+            .runtime
+            .acquisition
+            .download_submission_guards
+            .acquire_download(&effective_download_id)
+            .await;
         let existing = self
             .services
             .workflow
             .download_submissions
             .find_by_canonical_download_id(&effective_download_id)
             .await?;
-        let claims_unrecorded_observation = existing.is_none()
-            && matches!(stub_adoption, ObservationStubAdoption::ClaimForGrab(_))
-            && self
-                .is_open_foreign_observation(&effective_download_id)
-                .await;
-        if existing.is_none() && !claims_unrecorded_observation {
+        if existing.is_none()
+            && !(matches!(stub_adoption, ObservationStubAdoption::ClaimForGrab(_))
+                && self
+                    .is_open_foreign_observation(&effective_download_id)
+                    .await)
+        {
             // Adoption may already have withdrawn our pending intent. Keep
             // the title fenced until this unknown acceptance is reconciled.
             self.runtime
