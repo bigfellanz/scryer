@@ -2,11 +2,12 @@
 //! departure record, and the events public lists put on the feed.
 
 use super::*;
-use crate::lists::AppListActions;
 use crate::lists::act::ListActions;
 use crate::lists::fetch::{ListFailure, ListFailureClass};
+use crate::lists::gateway::{ListLibraryLookup, ListTitleLookup};
 use crate::lists::leave::LEFT_LIST_TAG;
 use crate::lists::test_support::{resolved_item, subscription};
+use crate::lists::{AppListActions, AppListLibraryLookup};
 use scryer_domain::{
     DomainEventPayload, DomainEventStream, LibraryPermission, ListMembershipState, ListMode,
     ListOnLeave, ListScope, MediaRequestStatus,
@@ -23,6 +24,46 @@ async fn list_events(harness: &MediaRequestTestHarness) -> Vec<DomainEvent> {
         .filter(|event| event.payload.event_type().as_str().starts_with("list_"))
         .cloned()
         .collect()
+}
+
+#[tokio::test]
+async fn a_show_in_two_libraries_is_found_in_the_one_the_list_adds_to() {
+    let harness = bootstrap_media_request_app();
+    // The copy outside the list's library has the smaller id, which decides
+    // between two copies when no library is preferred.
+    for (id, library_id) in [
+        ("title-alpha", "library-kept"),
+        ("title-beta", "library-lists"),
+    ] {
+        let mut title = make_due_hydration_title(id, MediaFacet::Series, 9061);
+        title.library_id = library_id.to_string();
+        harness.titles.store.lock().await.push(title);
+    }
+    let lookup = |library_id: Option<&str>| ListTitleLookup {
+        kind: MediaFacet::Series,
+        preferred_library_id: library_id.map(str::to_string),
+        external_ids: vec![ExternalId::new("tvdb".to_string(), "9061".to_string())],
+    };
+
+    let found = AppListLibraryLookup::new(&harness.app)
+        .find_titles(&[
+            lookup(Some("library-lists")),
+            lookup(Some("library-kept")),
+            lookup(Some("library-without-the-show")),
+            lookup(None),
+        ])
+        .await
+        .expect("lookup");
+
+    assert_eq!(
+        found,
+        [
+            Some("title-beta".to_string()),
+            Some("title-alpha".to_string()),
+            Some("title-alpha".to_string()),
+            Some("title-alpha".to_string()),
+        ]
+    );
 }
 
 #[tokio::test]

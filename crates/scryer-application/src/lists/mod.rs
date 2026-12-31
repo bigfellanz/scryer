@@ -29,7 +29,7 @@ mod route_options;
 mod runtime;
 pub mod vocabulary;
 #[cfg(test)]
-pub(crate) use runtime::AppListActions;
+pub(crate) use runtime::{AppListActions, AppListLibraryLookup};
 pub mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;

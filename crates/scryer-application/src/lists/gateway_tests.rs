@@ -377,12 +377,11 @@ impl ListLibraryLookup for FixtureLibrary {
     ) -> AppResult<Vec<Option<(String, String)>>> {
         Ok(targets.iter().map(|_| None).collect())
     }
-    async fn find_title(
-        &self,
-        _kind: &MediaFacet,
-        ids: &[ExternalId],
-    ) -> AppResult<Option<String>> {
-        Ok(ids.iter().find_map(|id| self.0.get(&id.value).cloned()))
+    async fn find_title(&self, target: &ListTitleLookup) -> AppResult<Option<String>> {
+        Ok(target
+            .external_ids
+            .iter()
+            .find_map(|id| self.0.get(&id.value).cloned()))
     }
 }
 
@@ -396,17 +395,20 @@ async fn items_resolve_per_kind_in_batches_and_find_their_library_title() {
     let resolver = GatewayListItemResolver::new(gateway.clone(), library);
     let mut inputs = Vec::from_fn(RESOLVE_TITLES_BATCH + 1, |n| ResolveInput {
         kind: MediaFacet::Movie,
+        library_id: None,
         external_ids: vec![id("trakt", &format!("trakt-{n}"))],
     });
     inputs.insert(
         3,
         ResolveInput {
             kind: MediaFacet::Anime,
+            library_id: None,
             external_ids: vec![id("anilist", "anilist-7")],
         },
     );
     inputs.push(ResolveInput {
         kind: MediaFacet::Series,
+        library_id: None,
         external_ids: Vec::new(),
     });
 
@@ -446,6 +448,56 @@ async fn items_resolve_per_kind_in_batches_and_find_their_library_title() {
     assert!(!series.resolved, "an item with no ids stays unresolved");
 }
 
+/// Records the library each lookup prefers.
+struct RecordingLibrary(Arc<Mutex<Vec<(MediaFacet, Option<String>)>>>);
+
+#[async_trait]
+impl ListLibraryLookup for RecordingLibrary {
+    async fn find_title(&self, target: &ListTitleLookup) -> AppResult<Option<String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((target.kind.clone(), target.preferred_library_id.clone()));
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_prefers_the_library_the_list_adds_the_kind_to() {
+    let items = chart_items_to_plugin_items(vec![
+        gateway_chart_item(1, 41, "series"),
+        gateway_chart_item(2, 42, "movie"),
+    ])
+    .into_iter()
+    .map(|(item, _)| item)
+    .collect::<Vec<_>>();
+    let mut list = chart_subscription(vec![MediaFacet::Series, MediaFacet::Movie]);
+    list.routes = vec![crate::lists::test_support::route(
+        MediaFacet::Series,
+        "library-series-lists",
+    )];
+    let lookups = Arc::new(Mutex::new(Vec::new()));
+    let resolver = GatewayListItemResolver::new(
+        Arc::new(RecordingResolveGateway::default()),
+        RecordingLibrary(lookups.clone()),
+    );
+
+    crate::lists::resolve::resolve_items(&list, items, &resolver)
+        .await
+        .expect("resolve");
+
+    let lookups = lookups.lock().unwrap().clone();
+    assert_eq!(lookups.len(), 2);
+    assert!(lookups.contains(&(
+        MediaFacet::Series,
+        Some("library-series-lists".to_string())
+    )));
+    assert!(
+        lookups.contains(&(MediaFacet::Movie, None)),
+        "a kind the list does not add has no preferred library"
+    );
+}
+
 #[tokio::test]
 async fn a_gateway_error_fails_the_whole_resolve() {
     let resolver = GatewayListItemResolver::new(
@@ -455,6 +507,7 @@ async fn a_gateway_error_fails_the_whole_resolve() {
     let error = resolver
         .resolve(&[ResolveInput {
             kind: MediaFacet::Series,
+            library_id: None,
             external_ids: vec![id("simkl", "simkl-1")],
         }])
         .await
