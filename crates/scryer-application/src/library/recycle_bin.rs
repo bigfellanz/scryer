@@ -920,12 +920,16 @@ pub(crate) async fn finish_conflict_recycle(
         return Err(invalid());
     }
     ensure_recycle_root(config).await?;
-    inspect_payload_location(&entry, &payload).await?;
-    if payload_is_manifest(&entry, &payload).await? {
-        return Err(invalid());
-    }
-    crate::location::title_folder_recovery::inspect_path(&payload, false).await?;
     let mut manifest = read_manifest(&entry).await?.ok_or_else(invalid)?;
+    if manifest.link_target.is_some() {
+        recycled_link_payload_path(&entry, payload.clone()).await?;
+    } else {
+        inspect_payload_location(&entry, &payload).await?;
+        if payload_is_manifest(&entry, &payload).await? {
+            return Err(invalid());
+        }
+        crate::location::title_folder_recovery::inspect_path(&payload, false).await?;
+    }
     if manifest.entry_id.as_deref() != Some(&prepared.entry_id)
         || manifest.original_path != prepared.original_path
         || manifest.source_operation_id.as_deref() != Some(&prepared.source_operation_id)
@@ -948,10 +952,30 @@ pub(crate) async fn finish_conflict_recycle(
     Ok(())
 }
 
+/// Reserve an entry for a regular file that is moved in later. A link is
+/// refused.
 pub(crate) async fn prepare_conflict_recycle(
     config: &RecycleBinConfig,
     source: &Path,
     manifest: RecycleManifest,
+) -> AppResult<PreparedRecycleFile> {
+    prepare_recycle(config, source, manifest, RecycleStep::Prepare).await
+}
+
+/// Reserve an entry for a reviewed library file, which may be a link.
+pub(crate) async fn prepare_reviewed_recycle(
+    config: &RecycleBinConfig,
+    source: &Path,
+    manifest: RecycleManifest,
+) -> AppResult<PreparedRecycleFile> {
+    prepare_recycle(config, source, manifest, RecycleStep::PrepareReviewed).await
+}
+
+async fn prepare_recycle(
+    config: &RecycleBinConfig,
+    source: &Path,
+    manifest: RecycleManifest,
+    step: RecycleStep,
 ) -> AppResult<PreparedRecycleFile> {
     if !config.enabled {
         return Err(AppError::validation_refused(
@@ -966,21 +990,14 @@ pub(crate) async fn prepare_conflict_recycle(
             "A reserved recycle entry requires its operation identity",
         )
     })?;
-    let result = recycle_file_inner(
-        config,
-        source,
-        source,
-        manifest,
-        false,
-        RecycleStep::Prepare,
-    )
-    .await?
-    .ok_or_else(|| {
-        AppError::validation_refused(
-            crate::LibraryReason::RegularFileRequired,
-            "The file disappeared before its recycle entry was reserved",
-        )
-    })?;
+    let result = recycle_file_inner(config, source, source, manifest, false, step)
+        .await?
+        .ok_or_else(|| {
+            AppError::validation_refused(
+                crate::LibraryReason::RegularFileRequired,
+                "The file disappeared before its recycle entry was reserved",
+            )
+        })?;
     Ok(PreparedRecycleFile {
         entry_id: result.entry_id,
         original_path,
@@ -1017,8 +1034,13 @@ async fn pending_conflict_recycle(
     ensure_source_within_roots(config, source)?;
     ensure_recycle_root(config).await?;
     crate::location::title_folder_recovery::inspect_path(&entry, false).await?;
-    inspect_payload_location(&entry, &payload).await?;
     let manifest = read_manifest(&entry).await?.ok_or_else(invalid)?;
+    // An earlier attempt may have put the link in the entry already.
+    let inspected = match payload.parent() {
+        Some(folder) if manifest.link_target.is_some() => folder,
+        _ => payload.as_path(),
+    };
+    inspect_payload_location(&entry, inspected).await?;
     if manifest.entry_id.as_deref() != Some(&prepared.entry_id)
         || manifest.original_path != prepared.original_path
         || manifest.source_operation_id.as_deref() != Some(&prepared.source_operation_id)
@@ -1234,6 +1256,50 @@ pub(crate) async fn execute_new_conflict_recycle(
     Ok(())
 }
 
+/// Move a reviewed library link into its reserved recycle entry and commit
+/// it. The file the link names is never opened, moved or removed. An attempt
+/// that stopped with the link in both places is finished from there.
+pub(crate) async fn execute_reviewed_link_recycle(
+    config: &RecycleBinConfig,
+    source: &Path,
+    prepared: &PreparedRecycleFile,
+    expected_source_version: &str,
+) -> AppResult<()> {
+    let changed = || {
+        AppError::validation_refused(
+            crate::delete_refusal::DeleteRefusal::PreviewStale,
+            "the reviewed link changed; it was kept",
+        )
+    };
+    let (entry, payload, manifest) = pending_conflict_recycle(config, source, prepared).await?;
+    let target = manifest.link_target_path().ok_or_else(changed)?;
+    if !crate::location::resolution::is_version_of_link_to(expected_source_version, &target) {
+        return Err(changed());
+    }
+    let in_bin = recycled_link_target(source, &target);
+    let placed = place_link(&in_bin, &payload).await?;
+    if placed == LinkPlaced::Occupied && !holds_recycled_link(&entry, &payload, &in_bin).await? {
+        return Err(changed());
+    }
+    // Read last: what is removed is the link that was reviewed.
+    let still_reviewed = source_version_matches(source, expected_source_version).await;
+    if !matches!(still_reviewed, Ok(true)) {
+        if placed == LinkPlaced::Placed {
+            let _ = Disk::process().remove(&payload, Remove::File).await;
+        }
+        return Err(still_reviewed.err().unwrap_or_else(changed));
+    }
+    remove_recycled_library_link(source).await?;
+    finish_conflict_recycle(config, prepared).await
+}
+
+/// Whether the entry's payload is a link with `target`'s text.
+async fn holds_recycled_link(entry: &Path, payload: &Path, target: &Path) -> AppResult<bool> {
+    let payload = recycled_link_payload_path(entry, payload.to_path_buf()).await?;
+    let held = Disk::process().read_link(&payload).await;
+    Ok(held.map_err(repository)? == target)
+}
+
 async fn reviewed_recycle_identity_matches(
     path: &Path,
     expected_version: &str,
@@ -1285,6 +1351,21 @@ pub(crate) async fn recover_reviewed_recycle(
             crate::delete_refusal::DeleteRefusal::PreviewStale,
             "the recycle receipt no longer matches the reviewed file",
         ));
+    }
+    // A link in the bin has its own time and holds no bytes: its text is all
+    // there is to compare.
+    let manifest = read_manifest(&entry).await?;
+    if let Some(target) = manifest.and_then(|manifest| manifest.link_target_path()) {
+        if !crate::location::resolution::is_version_of_link_to(&issue.file_version, &target)
+            || !holds_recycled_link(&entry, &payload, &recycled_link_target(&original, &target))
+                .await?
+        {
+            return Err(AppError::validation_refused(
+                crate::delete_refusal::DeleteRefusal::PreviewStale,
+                "the recycled link no longer matches the reviewed link",
+            ));
+        }
+        return finish_conflict_recycle(config, receipt).await;
     }
     crate::location::title_folder_recovery::inspect_path(&payload, false).await?;
     if !reviewed_recycle_identity_matches(&payload, &issue.file_version, linked_copy).await? {
@@ -1508,8 +1589,10 @@ mod conflict_recycle_tests {
 /// What a recycle does once its entry is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecycleStep {
-    /// Reserve the entry only; the file is moved later.
+    /// Reserve the entry only; the file is moved later. A link is refused.
     Prepare,
+    /// [`Self::Prepare`] for a file a person reviewed, which may be a link.
+    PrepareReviewed,
     /// Move the file in now. A move that must copy proves the copy at the
     /// user's depth before the source goes.
     Move(VerificationDepth),
@@ -1523,7 +1606,7 @@ async fn recycle_file_inner(
     commit_after_move: bool,
     step: RecycleStep,
 ) -> AppResult<Option<RecycleResult>> {
-    let prepare_only = step == RecycleStep::Prepare;
+    let prepare_only = !matches!(step, RecycleStep::Move(_));
     let source_reading = settled_reading(source_path).await?;
     match source_reading.exists() {
         Some(true) => {}
@@ -1542,16 +1625,10 @@ async fn recycle_file_inner(
     // stale/corrupt/out-of-root source path.
     ensure_source_within_roots(config, source_path)?;
     // A library link goes into an enabled bin as a link. It is never deleted
-    // here with the bin off, and never staged for a later move.
+    // here with the bin off, and staged for a later move only when reviewed.
     let source_is_link = source_reading.is(EntryKind::Symlink);
-    if source_is_link && (!config.enabled || prepare_only) {
-        return Err(AppError::validation_refused(
-            crate::LibraryReason::SymlinkRefused,
-            format!(
-                "refusing to delete {} because it is a symlink",
-                source_path.display()
-            ),
-        ));
+    if source_is_link && (!config.enabled || step == RecycleStep::Prepare) {
+        return Err(link_without_bin_refusal(source_path));
     }
     if !source_is_link && !source_reading.is(EntryKind::File) {
         return Err(AppError::validation_refused(
@@ -1664,7 +1741,7 @@ async fn recycle_file_inner(
     }
 
     let depth = match step {
-        RecycleStep::Prepare => {
+        RecycleStep::Prepare | RecycleStep::PrepareReviewed => {
             return Ok(Some(RecycleResult {
                 entry_id: dir_name,
                 entry_dir: recycle_dir.clone(),
@@ -1761,16 +1838,26 @@ async fn recycle_link_to_destination(
     recycled_path: &Path,
     target: &Path,
 ) -> AppResult<()> {
-    let in_bin = match source_path.parent() {
-        Some(parent) if !target.is_absolute() => parent.join(target),
-        _ => target.to_path_buf(),
-    };
+    let in_bin = recycled_link_target(source_path, target);
     if place_link(&in_bin, recycled_path).await? == LinkPlaced::Occupied {
         return Err(AppError::Repository(format!(
             "recycle payload {} is already taken",
             recycled_path.display()
         )));
     }
+    remove_recycled_library_link(source_path).await
+}
+
+/// The text a library link with `target`'s text has in the bin, where it
+/// names the same file.
+fn recycled_link_target(source_path: &Path, target: &Path) -> PathBuf {
+    match source_path.parent() {
+        Some(parent) if !target.is_absolute() => parent.join(target),
+        _ => target.to_path_buf(),
+    }
+}
+
+async fn remove_recycled_library_link(source_path: &Path) -> AppResult<()> {
     let removed = Disk::process().remove(source_path, Remove::File).await;
     removed.map(|_| ()).map_err(|error| {
         AppError::Repository(format!(
@@ -1779,6 +1866,17 @@ async fn recycle_link_to_destination(
             error
         ))
     })
+}
+
+/// The refusal of a library link that has no bin to go into.
+pub(crate) fn link_without_bin_refusal(source_path: &Path) -> AppError {
+    AppError::validation_refused(
+        crate::LibraryReason::SymlinkRefused,
+        format!(
+            "refusing to delete {} because it is a symlink",
+            source_path.display()
+        ),
+    )
 }
 
 /// What the entry a failed move was meant for holds.

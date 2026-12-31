@@ -1967,7 +1967,11 @@ impl AppUseCase {
         if context.title_id != issue.title_id
             || context.file_path != file.file_path
             || !manifest.entries.iter().any(|entry| {
-                entry.path == path && matches!(entry.delete_kind, DeletePathKind::File)
+                entry.path == path
+                    && matches!(
+                        entry.delete_kind,
+                        DeletePathKind::File | DeletePathKind::Symlink
+                    )
             })
         {
             return Err(changed());
@@ -1984,7 +1988,11 @@ impl AppUseCase {
             return Err(Self::recycle_bin_changed_refusal());
         }
         crate::fs_safety::refuse_uncounted_links(&path).await?;
-        let (version, mark) = crate::location::resolution::regular_file_snapshot(&path).await?;
+        let crate::location::resolution::LibraryFileSnapshot {
+            version,
+            mark,
+            is_link,
+        } = crate::location::resolution::library_file_snapshot(&path).await?;
         if !cfg!(unix) {
             // The persisted non-Unix version does not identify a file after a move.
             return Err(AppError::validation_refused(
@@ -1994,7 +2002,8 @@ impl AppUseCase {
         }
         // A second name is allowed only as the confirmed linked download copy,
         // proven again here by one volume and one file number.
-        let linked_copy = if mark.has_one_name() {
+        // A link is removed alone, whatever names the file it points to has.
+        let linked_copy = if is_link || mark.has_one_name() {
             None
         } else {
             let copy = match confirmed_copy {
@@ -2012,7 +2021,16 @@ impl AppUseCase {
         if !crate::location::resolution::version_still_holds(&version, &issue.file_version) {
             return Err(changed());
         }
-        crate::location::title_folder_recovery::inspect_path(&path, false).await?;
+        // The inspection refuses every link on the way, so the reviewed link
+        // itself is left out of it.
+        let inspected = match path.parent() {
+            Some(folder) if is_link => folder,
+            _ => path.as_path(),
+        };
+        crate::location::title_folder_recovery::inspect_path(inspected, false).await?;
+        if permanent && is_link {
+            return Err(crate::recycle_bin::link_without_bin_refusal(&path));
+        }
         if permanent {
             let receipt =
                 MediaIssueRemovalReceipt::Permanent(crate::recycle_bin::MediaIssueDeleteReceipt {
@@ -2050,7 +2068,7 @@ impl AppUseCase {
                 receipt.media_row =
                     Some(crate::recycle_bin::RecycledMediaRowSnapshot::from_media_file(file));
                 let prepared =
-                    crate::recycle_bin::prepare_conflict_recycle(&config, &path, receipt).await?;
+                    crate::recycle_bin::prepare_reviewed_recycle(&config, &path, receipt).await?;
                 self.store_media_issue_recycle_receipt(
                     &issue.id,
                     &MediaIssueRemovalReceipt::Recycle(
@@ -2064,14 +2082,19 @@ impl AppUseCase {
                 prepared
             }
         };
-        crate::recycle_bin::execute_new_conflict_recycle(
-            &config,
-            &path,
-            &prepared,
-            &version,
-            linked_copy.as_deref(),
-        )
-        .await?;
+        if is_link {
+            crate::recycle_bin::execute_reviewed_link_recycle(&config, &path, &prepared, &version)
+                .await?;
+        } else {
+            crate::recycle_bin::execute_new_conflict_recycle(
+                &config,
+                &path,
+                &prepared,
+                &version,
+                linked_copy.as_deref(),
+            )
+            .await?;
+        }
         Ok(MediaIssueRemovalReceipt::Recycle(
             crate::recycle_bin::MediaIssueRecycleReceipt {
                 file: prepared,
