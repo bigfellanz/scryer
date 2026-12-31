@@ -102,7 +102,8 @@ jobs:
           src=crates/scryer-application/src
           git checkout "$BASE" -- "$src/acquisition/workflow/task_runner.rs" "$src/acquisition/submission.rs"
           sed -i 's/is_some_and(|library_id| library_id != &entry.title.library_id);/is_some_and(|_| false);/' "$src/lists/runtime.rs"
-          ! git diff --quiet -- "$src/lists/runtime.rs"
+          sed -i 's/is_none_or(|kept| kept > &found)/is_none_or(|_| true)/' "$src/lists/runtime.rs"
+          [ "$(git diff --numstat -- "$src/lists/runtime.rs" | cut -f1)" = 2 ]
           sed -i 's/if mark.kind() != Some(crate::disk::EntryKind::Symlink) {/if mark.kind().is_some() {/' "$src/location/resolution.rs"
           ! git diff --quiet -- "$src/location/resolution.rs"
           git diff HEAD --stat
@@ -133,6 +134,8 @@ jobs:
             a_background_walk_that_yields_still_submits_what_it_found \
             queue_existing_title_download_claims_an_observation_without_a_stub_row \
             a_show_in_two_libraries_is_found_in_the_one_the_list_adds_to \
+            queue_existing_title_download_claims_an_observation_for_one_title_only \
+            a_series_movie_is_always_found_under_the_same_copy_of_its_show \
             a_linked_library_file_marked_bad_loses_only_its_link; do
             run "$name"; code=$?
             echo "RESULT $name exit code $code"
