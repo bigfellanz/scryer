@@ -488,10 +488,7 @@ async fn a_lookup_prefers_the_library_the_list_adds_the_kind_to() {
 
     let lookups = lookups.lock().unwrap().clone();
     assert_eq!(lookups.len(), 2);
-    assert!(lookups.contains(&(
-        MediaFacet::Series,
-        Some("library-series-lists".to_string())
-    )));
+    assert!(lookups.contains(&(MediaFacet::Series, Some("library-series-lists".to_string()))));
     assert!(
         lookups.contains(&(MediaFacet::Movie, None)),
         "a kind the list does not add has no preferred library"
