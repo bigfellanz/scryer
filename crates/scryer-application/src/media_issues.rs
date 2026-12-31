@@ -970,7 +970,7 @@ impl AppUseCase {
         let before = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
-        let mark = before.mark;
+        let mark = &before.mark;
         if !u64::try_from(file.size_bytes).is_ok_and(|size| mark.is_len(size)) {
             return Err(changed());
         }
@@ -980,9 +980,7 @@ impl AppUseCase {
         let after = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
-        if !Disk::process().version_holds(&after.version, &before.version)
-            || !mark.is_len(proof.size_bytes)
-        {
+        if !after.still_holds(&before) || !mark.is_len(proof.size_bytes) {
             return Err(changed());
         }
         Ok((before.version, proof))
@@ -993,7 +991,7 @@ impl AppUseCase {
     /// when the content is not the reported content or the file changes
     /// while it is read. Probes: the file's read before and after, and those
     /// of [`reported_content_at`].
-    async fn inspect_media_issue_file_held_to(
+    pub(crate) async fn inspect_media_issue_file_held_to(
         &self,
         file: &TitleMediaFile,
         issue: &MediaIssue,
@@ -1008,7 +1006,7 @@ impl AppUseCase {
         let before = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
-        let mark = before.mark;
+        let mark = &before.mark;
         if !u64::try_from(file.size_bytes).is_ok_and(|size| mark.is_len(size))
             || !mark.is_len(issue.content.size_bytes)
         {
@@ -1024,7 +1022,7 @@ impl AppUseCase {
         let after = crate::location::resolution::library_file_snapshot(&path)
             .await
             .map_err(|_| changed())?;
-        if !Disk::process().version_holds(&after.version, &before.version) {
+        if !after.still_holds(&before) {
             return Err(changed());
         }
         Ok(before.version)
@@ -1280,18 +1278,18 @@ impl AppUseCase {
         let library_file = crate::location::resolution::library_file_snapshot(&path).await?;
         // Only the link is removed. The file it names is never offered with
         // it, and the names that file has do not matter.
-        let copy = if library_file.is_link {
+        let copy = if library_file.is_link() {
             None
         } else {
             self.media_issue_download_copy(issue, Some(&library_file.mark))
                 .await?
         };
         let linked = copy.as_ref().is_some_and(|copy| copy.linked);
-        if !library_file.is_link && !library_file.mark.has_one_name() && !linked {
+        if !library_file.is_link() && !library_file.mark.has_one_name() && !linked {
             return Err(Self::hardlinked_file_refusal());
         }
         let preview = self
-            .preview_delete_media_file(actor, &issue.media_file_id)
+            .preview_delete_reported_media_file(actor, &issue.media_file_id)
             .await?;
         let mut sample_paths = vec![path.display().to_string()];
         let mut fingerprint = preview.fingerprint;
@@ -1314,7 +1312,7 @@ impl AppUseCase {
             ));
         }
         let permanent = !config.enabled;
-        if permanent && library_file.is_link {
+        if permanent && library_file.is_link() {
             return Err(crate::recycle_bin::link_without_bin_refusal(&path));
         }
         if permanent {
