@@ -18159,8 +18159,8 @@ async fn a_background_walk_that_yields_still_submits_what_it_found() {
     )
     .await;
     assert_eq!(
-        download_client.submitted_release_titles.lock().await.len(),
-        1,
+        *download_client.submitted_release_titles.lock().await,
+        vec![FIRST_SEASON_PACK],
         "the pack found before the hand-over is submitted before the operator's turn"
     );
     drop(operator_guard);
@@ -18205,6 +18205,7 @@ async fn a_cancelled_interactive_walk_submits_no_pack_it_found() {
         .expect("cancelled walk finishes cleanly");
     assert_eq!(stats.proposals, 1, "the first season's pack had been found");
     assert_eq!(stats.committed, 0);
+    assert_eq!(stats.set_aside, 1);
     assert!(
         download_client
             .submitted_release_titles
