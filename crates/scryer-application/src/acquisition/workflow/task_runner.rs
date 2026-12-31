@@ -1783,10 +1783,10 @@ async fn arbitrate_and_commit_title_grabs(
     let mut set_aside = 0usize;
     for proposal in proposals {
         // An operator who cancels their own search wants nothing more grabbed.
-        // A background walk's token only says that an operator's search wants
-        // the title: the walk stops searching, but it still submits what it
-        // found. Its queries are already recorded as coverage, so a proposal
-        // dropped here would not be found again by the next cycle.
+        // A background walk's token only says that an operator wants the title:
+        // the walk stops searching, but it still submits what it found. Its
+        // queries are already recorded as coverage, so a proposal dropped here
+        // would not be found again by the next cycle.
         if !automatic && cancellation.is_cancelled() {
             set_aside += 1;
             continue;

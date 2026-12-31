@@ -18081,48 +18081,67 @@ async fn a_yielded_title_goes_to_the_queued_operator_before_the_next_cycle() {
     );
 }
 
-/// Answers gated queries one at a time until a second episode's query is
-/// waiting at the gate, so the first episode's release is already a proposal.
-async fn answer_queries_until_a_second_episode_is_searched(
-    indexer: &TrackingIndexerClient,
-    gate: &tokio::sync::Semaphore,
-) {
-    loop {
-        indexer.search_started.notified().await;
-        let episodes = indexer
-            .searches
-            .lock()
-            .await
-            .iter()
-            .filter_map(|search| search.episode)
-            .collect::<HashSet<_>>();
-        if episodes.len() > 1 {
-            return;
-        }
-        gate.add_permits(1);
-    }
-}
+/// The season pack the gated fixture's indexer offers for its first season.
+const FIRST_SEASON_PACK: &str = "Series.Pack.Scope.S01.1080p.WEB-DL-PACK";
 
-/// Handing the title to an operator ends the background walk's searching, not
-/// the grabs it has already chosen: their queries count as coverage, so the
-/// next cycle would not find them again.
-#[tokio::test]
-async fn a_background_walk_that_yields_still_submits_what_it_found() {
+/// Two seasons of missing episodes and an indexer whose queries wait at a gate.
+async fn seed_gated_two_season_fixture() -> (
+    AppUseCase,
+    Title,
+    Arc<TrackingIndexerClient>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<StubDownloadClient>,
+) {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let indexer = Arc::new(TrackingIndexerClient {
         search_gate: Some(gate.clone()),
         ..TrackingIndexerClient::default()
-            .with_season_pack_titles(["Unrelated.Series.S01.1080p.WEB-DL".to_string()])
+            .with_title_pack_titles(["Unrelated.Series.S01-S02.1080p.WEB-DL".to_string()])
+            .with_season_pack_titles([FIRST_SEASON_PACK.to_string()])
     });
-    let (app, title, indexer, download_client) =
-        seed_recent_failed_season_pack_fixture_with_indexer(indexer).await;
+    let download_client = Arc::new(StubDownloadClient::default().with_unique_job_ids());
+    let (app, title, indexer, _) =
+        seed_series_scope_fixture(indexer, &[1, 2], download_client.clone(), 2, 2).await;
+    (app, title, indexer, gate, download_client)
+}
+
+/// Answers gated queries until the second season's pack query waits at the
+/// gate, so the first season's pack is already a proposal.
+async fn answer_queries_until_the_second_season_is_searched(
+    indexer: &TrackingIndexerClient,
+    gate: &tokio::sync::Semaphore,
+) {
+    let mut answered = 0;
+    loop {
+        // The client records a query before it announces it, and an
+        // announcement nobody waits for yet is kept, so none is missed here.
+        indexer.search_started.notified().await;
+        let searches = indexer.searches.lock().await;
+        assert!(
+            searches.iter().all(|search| search.episode.is_none()),
+            "pack queries come before every episode query"
+        );
+        if searches.iter().any(|search| search.season == Some(2)) {
+            return;
+        }
+        gate.add_permits(searches.len() - answered);
+        answered = searches.len();
+    }
+}
+
+/// Handing the title to an operator ends the background walk's searching, not
+/// the season packs it has already found: their queries count as coverage, so
+/// the next cycle would not find them again.
+#[tokio::test]
+async fn a_background_walk_that_yields_still_submits_what_it_found() {
+    let (app, title, indexer, gate, download_client) = seed_gated_two_season_fixture().await;
     let walk = tokio::spawn({
         let app = app.clone();
         async move { app.run_background_acquisition_cycle_once().await }
     });
     within_deadline(
-        "the second episode's query",
-        answer_queries_until_a_second_episode_is_searched(&indexer, &gate),
+        "the second season's pack query",
+        answer_queries_until_the_second_season_is_searched(&indexer, &gate),
     )
     .await;
     assert!(
@@ -18131,7 +18150,7 @@ async fn a_background_walk_that_yields_still_submits_what_it_found() {
             .lock()
             .await
             .is_empty(),
-        "grabs are only submitted at the end of the walk"
+        "season packs are only submitted at the end of the walk"
     );
 
     let operator_guard = within_deadline(
@@ -18142,26 +18161,20 @@ async fn a_background_walk_that_yields_still_submits_what_it_found() {
     assert_eq!(
         download_client.submitted_release_titles.lock().await.len(),
         1,
-        "the release found before the hand-over is submitted before the operator's turn"
+        "the pack found before the hand-over is submitted before the operator's turn"
     );
     drop(operator_guard);
+    gate.add_permits(1_000);
     within_deadline("the background cycle to end", walk)
         .await
         .expect("walk task");
 }
 
 /// The other side of the same rule: an operator who cancels their own search
-/// gets no further grabs, found or not.
+/// gets no season pack it had found.
 #[tokio::test]
-async fn a_cancelled_interactive_walk_submits_nothing_it_found() {
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let indexer = Arc::new(TrackingIndexerClient {
-        search_gate: Some(gate.clone()),
-        ..TrackingIndexerClient::default()
-            .with_season_pack_titles(["Unrelated.Series.S01.1080p.WEB-DL".to_string()])
-    });
-    let (app, title, indexer, download_client) =
-        seed_recent_failed_season_pack_fixture_with_indexer(indexer).await;
+async fn a_cancelled_interactive_walk_submits_no_pack_it_found() {
+    let (app, title, indexer, gate, download_client) = seed_gated_two_season_fixture().await;
     let cancellation = tokio_util::sync::CancellationToken::new();
     let walk = tokio::spawn({
         let app = app.clone();
@@ -18180,8 +18193,8 @@ async fn a_cancelled_interactive_walk_submits_nothing_it_found() {
         }
     });
     within_deadline(
-        "the second episode's query",
-        answer_queries_until_a_second_episode_is_searched(&indexer, &gate),
+        "the second season's pack query",
+        answer_queries_until_the_second_season_is_searched(&indexer, &gate),
     )
     .await;
 
@@ -18190,7 +18203,7 @@ async fn a_cancelled_interactive_walk_submits_nothing_it_found() {
         .await
         .expect("walk task")
         .expect("cancelled walk finishes cleanly");
-    assert!(stats.proposals > 0, "a release had been found");
+    assert_eq!(stats.proposals, 1, "the first season's pack had been found");
     assert_eq!(stats.committed, 0);
     assert!(
         download_client
