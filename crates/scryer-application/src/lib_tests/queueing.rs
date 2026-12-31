@@ -2526,6 +2526,98 @@ async fn queue_existing_title_download_adopts_a_foreign_observation_stub_identit
     assert_eq!(download_client.submitted_download_ids.lock().await.len(), 1);
 }
 
+/// The registry records an observed job before the tracker writes the job's stub
+/// row, so a grab can be told about an identity that has no submission yet.
+#[tokio::test]
+async fn queue_existing_title_download_claims_an_observation_without_a_stub_row() {
+    let download_client = Arc::new(StubDownloadClient::default());
+    let download_submissions = Arc::new(TrackingDownloadSubmissionRepo::default());
+    let registry = Arc::new(super::downloads::RecordingDownloadRegistry::default());
+    let (base_app, user) = bootstrap_with_cleanup_tracking(
+        download_client.clone(),
+        download_submissions.clone(),
+        Arc::new(TrackingPendingReleaseRepo::default()),
+    );
+    let app =
+        base_app.with_test_overrides(|services| services.with_download_registry(registry.clone()));
+    let title = app
+        .add_title(
+            &user,
+            NewTitle {
+                name: "Observed Early".into(),
+                facet: MediaFacet::Movie,
+                monitored: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create title");
+    let foreign_download_id = scryer_domain::download_identity::DownloadId::new();
+    let job_id = format!("job-for-{}", title.id);
+    registry
+        .bind(
+            ClientJobLocator::new(Some("primary"), "nzbget", &job_id),
+            foreign_download_id,
+        )
+        .await;
+    *download_submissions
+        .adopted_existing_download_id
+        .lock()
+        .await = Some(foreign_download_id);
+
+    let outcome = app
+        .queue_existing_title_download(
+            &user,
+            &title.id,
+            QueuedReleaseSelection {
+                source_hint: Some("https://example.invalid/observed-early.nzb".to_string()),
+                source_kind: Some(DownloadSourceKind::NzbUrl),
+                source_title: Some("Observed.Early.2026.1080p.WEB-DL".to_string()),
+                ..Default::default()
+            },
+            SubmissionScope::Title,
+            SubmissionConflictPolicy::Abort,
+        )
+        .await
+        .expect("a grab claims a job the registry only observed");
+    let QueueDownloadOutcome::Queued(queued) = outcome else {
+        panic!("the claimed grab should be returned as queued");
+    };
+
+    assert!(!queued.reused_existing);
+    assert_eq!(queued.job_id, job_id);
+    {
+        let submissions = download_submissions.store.lock().await;
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].download_id, foreign_download_id);
+        assert_eq!(submissions[0].title_id, title.id);
+        assert!(submissions[0].request_signature.is_some());
+    }
+
+    // The title is not left fenced behind an unknown acceptance: asking for the
+    // same release again finds the recorded grab.
+    let repeated = app
+        .queue_existing_title_download(
+            &user,
+            &title.id,
+            QueuedReleaseSelection {
+                source_hint: Some("https://example.invalid/observed-early.nzb".to_string()),
+                source_kind: Some(DownloadSourceKind::NzbUrl),
+                source_title: Some("Observed.Early.2026.1080p.WEB-DL".to_string()),
+                ..Default::default()
+            },
+            SubmissionScope::Title,
+            SubmissionConflictPolicy::Abort,
+        )
+        .await
+        .expect("the title accepts grabs after the claim");
+    let QueueDownloadOutcome::Queued(repeated) = repeated else {
+        panic!("the repeated grab should reuse the recorded one");
+    };
+    assert!(repeated.reused_existing);
+    assert_eq!(download_client.submitted_download_ids.lock().await.len(), 1);
+}
+
 #[tokio::test]
 async fn queue_existing_title_download_rejects_cross_title_client_identity() {
     let download_client = Arc::new(StubDownloadClient::default());

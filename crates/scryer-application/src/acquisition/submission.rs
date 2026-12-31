@@ -170,6 +170,10 @@ fn submission_matches_intent(
 /// belongs to no title, so it is not another title's grab: the grab claims it,
 /// and the store then records the job as a Scryer submission under the
 /// identity it already had.
+///
+/// The registry learns of an observed job before the tracker writes that stub,
+/// so a grab can also land on an observation that has no row yet. It is claimed
+/// the same way.
 enum ObservationStubAdoption {
     /// This call is the grab's own client mutation; claim the stub and freeze
     /// the grab's seed goals on it.
@@ -238,6 +242,35 @@ impl AppUseCase {
         }
     }
 
+    /// Whether the registry knows this download only as a live client job that
+    /// Scryer observed and never submitted. A lookup that fails answers no, so
+    /// the caller keeps the title fenced.
+    async fn is_open_foreign_observation(
+        &self,
+        download_id: &scryer_domain::download_identity::DownloadId,
+    ) -> bool {
+        match self
+            .services
+            .workflow
+            .download_registry
+            .load_download(download_id)
+            .await
+        {
+            Ok(record) => record.is_some_and(|record| {
+                record.origin == crate::DownloadOrigin::ForeignObservation
+                    && record.terminal_at.is_none()
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    download_id = %download_id,
+                    error = %error,
+                    "could not look up an adopted download identity"
+                );
+                false
+            }
+        }
+    }
+
     async fn adopt_canonical_download(
         &self,
         intent: &CanonicalDownloadSubmissionIntent,
@@ -247,13 +280,18 @@ impl AppUseCase {
         stub_adoption: ObservationStubAdoption,
     ) -> AppResult<CanonicalDownloadSubmissionOutcome> {
         let title_id = request.title.id.as_str();
-        let Some(existing) = self
+        let existing = self
             .services
             .workflow
             .download_submissions
             .find_by_canonical_download_id(&effective_download_id)
-            .await?
-        else {
+            .await?;
+        let claims_unrecorded_observation = existing.is_none()
+            && matches!(stub_adoption, ObservationStubAdoption::ClaimForGrab(_))
+            && self
+                .is_open_foreign_observation(&effective_download_id)
+                .await;
+        if existing.is_none() && !claims_unrecorded_observation {
             // Adoption may already have withdrawn our pending intent. Keep
             // the title fenced until this unknown acceptance is reconciled.
             self.runtime
@@ -266,15 +304,22 @@ impl AppUseCase {
             return Err(AppError::DownloadSubmitAmbiguous(format!(
                 "download client reused canonical identity {effective_download_id}, but its submission could not be loaded"
             )));
-        };
+        }
         let claimed_stub_seed_goals = match stub_adoption {
-            ObservationStubAdoption::ClaimForGrab(seed_goals) if existing.is_observation_stub() => {
+            ObservationStubAdoption::ClaimForGrab(seed_goals)
+                if existing
+                    .as_ref()
+                    .is_none_or(DownloadSubmission::is_observation_stub) =>
+            {
                 Some(seed_goals)
             }
             _ => None,
         };
         let claims_observation_stub = claimed_stub_seed_goals.is_some();
-        if !claims_observation_stub && existing.title_id != title_id {
+        if !claims_observation_stub
+            && let Some(existing) = &existing
+            && existing.title_id != title_id
+        {
             return Err(AppError::DownloadSubmitRejected(format!(
                 "download client reused canonical identity {effective_download_id} owned by title {}, not {title_id}",
                 existing.title_id
@@ -283,10 +328,11 @@ impl AppUseCase {
 
         let accepted_identity =
             accepted_identity_for_grab(intent, request, effective_download_id, &adopted_grab);
-        if existing.request_signature.is_none()
-            && existing.source_hint.is_none()
-            && existing.source_title.is_none()
-        {
+        if existing.as_ref().is_none_or(|existing| {
+            existing.request_signature.is_none()
+                && existing.source_hint.is_none()
+                && existing.source_title.is_none()
+        }) {
             let submission =
                 submission_for_grab(intent, request, effective_download_id, &adopted_grab);
             let seed_goals = claimed_stub_seed_goals.flatten();
