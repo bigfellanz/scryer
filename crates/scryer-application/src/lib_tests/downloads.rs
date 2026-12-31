@@ -10,7 +10,7 @@ pub(crate) struct RecordingDownloadRegistry {
     rows: Arc<Mutex<HashMap<ClientJobLocator, scryer_domain::download_identity::DownloadId>>>,
     binding_times: Arc<Mutex<DownloadBindingTimes>>,
     ended: Arc<Mutex<HashSet<scryer_domain::download_identity::DownloadId>>>,
-    terminal: Arc<Mutex<HashSet<scryer_domain::download_identity::DownloadId>>>,
+    pub(super) terminal: Arc<Mutex<HashSet<scryer_domain::download_identity::DownloadId>>>,
     reconcile_candidates: Arc<Mutex<Vec<DownloadClientBindingRecord>>>,
     failing_bindings: Arc<Mutex<HashSet<ClientJobLocator>>>,
     /// Submissions listed as never observed while their binding is active.

@@ -2618,6 +2618,154 @@ async fn queue_existing_title_download_claims_an_observation_without_a_stub_row(
     assert_eq!(download_client.submitted_download_ids.lock().await.len(), 1);
 }
 
+async fn queue_observed_job(
+    app: &AppUseCase,
+    user: &User,
+    title_id: &str,
+) -> AppResult<QueueDownloadOutcome> {
+    app.queue_existing_title_download(
+        user,
+        title_id,
+        QueuedReleaseSelection {
+            source_hint: Some(format!("https://example.invalid/{title_id}.nzb")),
+            source_kind: Some(DownloadSourceKind::NzbUrl),
+            source_title: Some("Observed.Once.2026.1080p.WEB-DL".to_string()),
+            ..Default::default()
+        },
+        SubmissionScope::Title,
+        SubmissionConflictPolicy::Abort,
+    )
+    .await
+}
+
+/// One observed job belongs to one title. Two titles told about the same
+/// identity at the same moment take turns: the first keeps its grab and the
+/// second is turned away.
+#[tokio::test]
+async fn queue_existing_title_download_claims_an_observation_for_one_title_only() {
+    let download_submissions = Arc::new(TrackingDownloadSubmissionRepo::default());
+    let registry = Arc::new(super::downloads::RecordingDownloadRegistry::default());
+    let (base_app, user) = bootstrap_with_cleanup_tracking(
+        Arc::new(StubDownloadClient::default()),
+        download_submissions.clone(),
+        Arc::new(TrackingPendingReleaseRepo::default()),
+    );
+    let app =
+        base_app.with_test_overrides(|services| services.with_download_registry(registry.clone()));
+    let foreign_download_id = scryer_domain::download_identity::DownloadId::new();
+    let mut title_ids = Vec::new();
+    for name in ["Observed First", "Observed Second"] {
+        let title = app
+            .add_title(
+                &user,
+                NewTitle {
+                    name: name.into(),
+                    facet: MediaFacet::Movie,
+                    monitored: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create title");
+        let job_id = format!("job-for-{}", title.id);
+        registry
+            .bind(
+                ClientJobLocator::new(Some("primary"), "nzbget", &job_id),
+                foreign_download_id,
+            )
+            .await;
+        title_ids.push(title.id);
+    }
+
+    // Hold the job's lock until both grabs have been told about it.
+    let held = app
+        .runtime
+        .acquisition
+        .download_submission_guards
+        .acquire_download(&foreign_download_id)
+        .await;
+    let mut first = Box::pin(queue_observed_job(&app, &user, &title_ids[0]));
+    let mut second = Box::pin(queue_observed_job(&app, &user, &title_ids[1]));
+    for grab in [&mut first, &mut second] {
+        *download_submissions
+            .adopted_existing_download_id
+            .lock()
+            .await = Some(foreign_download_id);
+        tokio::time::timeout(std::time::Duration::from_millis(500), grab)
+            .await
+            .expect_err("a grab waits while another one adopts the same job");
+        assert!(
+            download_submissions
+                .adopted_existing_download_id
+                .lock()
+                .await
+                .is_none()
+        );
+    }
+    drop(held);
+    let (first, second) = tokio::join!(first, second);
+
+    assert_matches!(first, Ok(QueueDownloadOutcome::Queued(_)));
+    assert_matches!(second, Err(AppError::DownloadSubmitRejected(_)));
+    let submissions = download_submissions.store.lock().await;
+    let owners = submissions
+        .iter()
+        .filter(|submission| submission.download_id == foreign_download_id)
+        .map(|submission| submission.title_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(owners, [title_ids[0].as_str()]);
+}
+
+/// A job the registry has already closed is not claimed: what it became is
+/// unknown, so the title stays fenced.
+#[tokio::test]
+async fn queue_existing_title_download_does_not_claim_a_closed_observation() {
+    let download_submissions = Arc::new(TrackingDownloadSubmissionRepo::default());
+    let registry = Arc::new(super::downloads::RecordingDownloadRegistry::default());
+    let (base_app, user) = bootstrap_with_cleanup_tracking(
+        Arc::new(StubDownloadClient::default()),
+        download_submissions.clone(),
+        Arc::new(TrackingPendingReleaseRepo::default()),
+    );
+    let app =
+        base_app.with_test_overrides(|services| services.with_download_registry(registry.clone()));
+    let title = app
+        .add_title(
+            &user,
+            NewTitle {
+                name: "Observed Late".into(),
+                facet: MediaFacet::Movie,
+                monitored: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create title");
+    let foreign_download_id = scryer_domain::download_identity::DownloadId::new();
+    let job_id = format!("job-for-{}", title.id);
+    registry
+        .bind(
+            ClientJobLocator::new(Some("primary"), "nzbget", &job_id),
+            foreign_download_id,
+        )
+        .await;
+    registry.terminal.lock().await.insert(foreign_download_id);
+    *download_submissions
+        .adopted_existing_download_id
+        .lock()
+        .await = Some(foreign_download_id);
+
+    let refused = queue_observed_job(&app, &user, &title.id).await;
+
+    assert_matches!(refused, Err(AppError::DownloadSubmitAmbiguous(_)));
+    let submissions = download_submissions.store.lock().await;
+    assert!(
+        submissions
+            .iter()
+            .all(|submission| submission.download_id != foreign_download_id)
+    );
+}
+
 #[tokio::test]
 async fn queue_existing_title_download_rejects_cross_title_client_identity() {
     let download_client = Arc::new(StubDownloadClient::default());
