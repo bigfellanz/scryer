@@ -825,8 +825,14 @@ impl ListLibraryLookup for AppListLibraryLookup<'_> {
                     link.series_title_id == parent.title.id
                         && series_movie_matches(&link.movie, ids)
                 }) {
-                    result[batch * super::gateway::RESOLVE_TITLES_BATCH + parent.lookup_index] =
-                        Some((parent.title.id.clone(), link.id.clone()));
+                    // The show can be in several libraries; settle on the same
+                    // copy every time.
+                    let found = (parent.title.id.clone(), link.id.clone());
+                    let at = batch * super::gateway::RESOLVE_TITLES_BATCH + parent.lookup_index;
+                    let slot = &mut result[at];
+                    if slot.as_ref().is_none_or(|kept| kept > &found) {
+                        *slot = Some(found);
+                    }
                 }
             }
         }

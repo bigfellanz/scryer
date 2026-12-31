@@ -67,6 +67,45 @@ async fn a_show_in_two_libraries_is_found_in_the_one_the_list_adds_to() {
 }
 
 #[tokio::test]
+async fn a_series_movie_is_always_found_under_the_same_copy_of_its_show() {
+    let harness = bootstrap_media_request_app();
+    let mut links = Vec::new();
+    for id in ["title-alpha", "title-beta"] {
+        let title = make_due_hydration_title(id, MediaFacet::Series, 9062);
+        harness.titles.store.lock().await.push(title);
+        let link = harness
+            .app
+            .services
+            .catalog
+            .shows
+            .upsert_series_movie_link(test_series_movie_link(
+                id,
+                "Fixture Series Movie",
+                Some(2026),
+                None,
+                Some("9063"),
+            ))
+            .await
+            .expect("link the movie to the show");
+        links.push(link.id);
+    }
+    let target = scryer_domain::ListSeriesMovieTarget {
+        parent_smg_id: 1,
+        parent_tvdb_id: Some(9062),
+        parent_name: "Fixture Show".to_string(),
+        link_id: None,
+    };
+    let movie_ids = vec![ExternalId::new("tvdb".to_string(), "9063".to_string())];
+
+    let found = AppListLibraryLookup::new(&harness.app)
+        .find_series_movies(&[(target, movie_ids)])
+        .await
+        .expect("lookup");
+
+    assert_eq!(found, [Some(("title-alpha".to_string(), links[0].clone()))]);
+}
+
+#[tokio::test]
 async fn the_tag_action_registers_the_left_list_tag_once_and_applies_it() {
     let harness = bootstrap_media_request_app();
     harness
