@@ -79,11 +79,10 @@ jobs:
       CARGO_PROFILE_DEV_STRIP: debuginfo
       CARGO_PROFILE_TEST_STRIP: debuginfo
       RUST_MIN_STACK: "16777216"
-      FIXED_FILE: crates/scryer-application/src/acquisition/workflow/task_runner.rs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 10
+          fetch-depth: 60
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: trust-root
@@ -97,9 +96,14 @@ jobs:
           tool: nextest
       - name: Put the original code back
         if: matrix.fix == 'without'
+        # Only the behaviour goes back, so the new tests still compile.
         run: |
-          git checkout "$BASE" -- "$FIXED_FILE"
-          git diff --cached --stat
+          set -euo pipefail
+          src=crates/scryer-application/src
+          git checkout "$BASE" -- "$src/acquisition/workflow/task_runner.rs" "$src/acquisition/submission.rs"
+          sed -i 's/is_some_and(|library_id| library_id != &entry.title.library_id);/is_some_and(|_| false);/' "$src/lists/runtime.rs"
+          ! git diff --quiet -- "$src/lists/runtime.rs"
+          git diff HEAD --stat
       - name: Extra memory
         # Compiling this package's tests needs more than the runner has: it is
         # ended with exit code 143 (the same happens in the upstream run).
@@ -117,14 +121,22 @@ jobs:
           echo "RUSTFLAGS=$RUSTFLAGS" >> "$GITHUB_ENV"
           cargo nextest run -p scryer-application --lib --locked --no-run
           kill %1
-      - name: The two new tests
+      - name: The new tests
         run: |
           set -uo pipefail
           run() { cargo nextest run -p scryer-application --lib --locked --no-fail-fast "$1"; }
           run a_cancelled_interactive_walk_submits_no_pack_it_found || exit 1
-          run a_background_walk_that_yields_still_submits_what_it_found; code=$?
-          echo "background test exit code: $code"
-          if [ "${{ matrix.fix }}" = with ]; then test "$code" = 0; else test "$code" = 100; fi
+          bad=0
+          for name in \
+            a_background_walk_that_yields_still_submits_what_it_found \
+            queue_existing_title_download_claims_an_observation_without_a_stub_row \
+            a_show_in_two_libraries_is_found_in_the_one_the_list_adds_to; do
+            run "$name"; code=$?
+            echo "RESULT $name exit code $code"
+            if [ "${{ matrix.fix }}" = with ]; then want=0; else want=100; fi
+            [ "$code" = "$want" ] || bad=1
+          done
+          exit "$bad"
       - name: All tests of this package
         if: ${{ !cancelled() }}
         run: cargo nextest run -p scryer-application --lib --locked --no-fail-fast
