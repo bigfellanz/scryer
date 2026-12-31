@@ -18081,6 +18081,126 @@ async fn a_yielded_title_goes_to_the_queued_operator_before_the_next_cycle() {
     );
 }
 
+/// Answers gated queries one at a time until a second episode's query is
+/// waiting at the gate, so the first episode's release is already a proposal.
+async fn answer_queries_until_a_second_episode_is_searched(
+    indexer: &TrackingIndexerClient,
+    gate: &tokio::sync::Semaphore,
+) {
+    loop {
+        indexer.search_started.notified().await;
+        let episodes = indexer
+            .searches
+            .lock()
+            .await
+            .iter()
+            .filter_map(|search| search.episode)
+            .collect::<HashSet<_>>();
+        if episodes.len() > 1 {
+            return;
+        }
+        gate.add_permits(1);
+    }
+}
+
+/// Handing the title to an operator ends the background walk's searching, not
+/// the grabs it has already chosen: their queries count as coverage, so the
+/// next cycle would not find them again.
+#[tokio::test]
+async fn a_background_walk_that_yields_still_submits_what_it_found() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let indexer = Arc::new(TrackingIndexerClient {
+        search_gate: Some(gate.clone()),
+        ..TrackingIndexerClient::default()
+            .with_season_pack_titles(["Unrelated.Series.S01.1080p.WEB-DL".to_string()])
+    });
+    let (app, title, indexer, download_client) =
+        seed_recent_failed_season_pack_fixture_with_indexer(indexer).await;
+    let walk = tokio::spawn({
+        let app = app.clone();
+        async move { app.run_background_acquisition_cycle_once().await }
+    });
+    within_deadline(
+        "the second episode's query",
+        answer_queries_until_a_second_episode_is_searched(&indexer, &gate),
+    )
+    .await;
+    assert!(
+        download_client
+            .submitted_release_titles
+            .lock()
+            .await
+            .is_empty(),
+        "grabs are only submitted at the end of the walk"
+    );
+
+    let operator_guard = within_deadline(
+        "the title to be handed over",
+        app.runtime.acquisition.title_walk_locks.acquire(&title.id),
+    )
+    .await;
+    assert_eq!(
+        download_client.submitted_release_titles.lock().await.len(),
+        1,
+        "the release found before the hand-over is submitted before the operator's turn"
+    );
+    drop(operator_guard);
+    within_deadline("the background cycle to end", walk)
+        .await
+        .expect("walk task");
+}
+
+/// The other side of the same rule: an operator who cancels their own search
+/// gets no further grabs, found or not.
+#[tokio::test]
+async fn a_cancelled_interactive_walk_submits_nothing_it_found() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let indexer = Arc::new(TrackingIndexerClient {
+        search_gate: Some(gate.clone()),
+        ..TrackingIndexerClient::default()
+            .with_season_pack_titles(["Unrelated.Series.S01.1080p.WEB-DL".to_string()])
+    });
+    let (app, title, indexer, download_client) =
+        seed_recent_failed_season_pack_fixture_with_indexer(indexer).await;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let walk = tokio::spawn({
+        let app = app.clone();
+        let title_id = title.id.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            crate::acquisition::workflow::run_interactive_title_acquisition_walk(
+                &app,
+                &title_id,
+                None,
+                None,
+                cancellation,
+                |_| {},
+            )
+            .await
+        }
+    });
+    within_deadline(
+        "the second episode's query",
+        answer_queries_until_a_second_episode_is_searched(&indexer, &gate),
+    )
+    .await;
+
+    cancellation.cancel();
+    let stats = within_deadline("the cancelled walk to end", walk)
+        .await
+        .expect("walk task")
+        .expect("cancelled walk finishes cleanly");
+    assert!(stats.proposals > 0, "a release had been found");
+    assert_eq!(stats.committed, 0);
+    assert!(
+        download_client
+            .submitted_release_titles
+            .lock()
+            .await
+            .is_empty()
+    );
+}
+
 /// A cancelled job stops the walk between work items instead of running the
 /// whole title out.
 #[tokio::test]
