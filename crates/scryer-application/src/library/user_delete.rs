@@ -959,6 +959,21 @@ impl AppUseCase {
             .map(|(preview, _)| preview)
     }
 
+    /// [`Self::preview_delete_media_file`] for one reported file, which may
+    /// be a link: judged by where its entry sits, as
+    /// [`Self::remove_reviewed_media_file`] judges it.
+    pub(crate) async fn preview_delete_reported_media_file(
+        &self,
+        actor: &User,
+        file_id: &str,
+    ) -> AppResult<DeletePreview> {
+        let (mut preview, _) = self
+            .media_file_preview_with_context(actor, file_id, MediaFileDeleteOrigin::SingleFile)
+            .await?;
+        preview.linked_film = self.linked_film_file_preview(actor, file_id, true).await?;
+        Ok(preview)
+    }
+
     /// The preview the single-file delete dialog confirms with a
     /// [`MediaFileDisposal`]: [`Self::preview_delete_media_file_unpaired`],
     /// with the paired-film part when `linked_film_other_previews` is set
@@ -1943,7 +1958,7 @@ impl AppUseCase {
                 &confirmation.preview_fingerprint,
             );
         let context = self
-            .resolve_media_file_delete_context(&file.id, MediaFileDeleteOrigin::User, None)
+            .resolve_media_file_delete_context(&file.id, MediaFileDeleteOrigin::SingleFile, None)
             .await?;
         let manifest = self
             .validate_delete_context(
@@ -1988,11 +2003,9 @@ impl AppUseCase {
             return Err(Self::recycle_bin_changed_refusal());
         }
         crate::fs_safety::refuse_uncounted_links(&path).await?;
-        let crate::location::resolution::LibraryFileSnapshot {
-            version,
-            mark,
-            is_link,
-        } = crate::location::resolution::library_file_snapshot(&path).await?;
+        let snapshot = crate::location::resolution::library_file_snapshot(&path).await?;
+        let is_link = snapshot.is_link();
+        let crate::location::resolution::LibraryFileSnapshot { version, mark, .. } = snapshot;
         if !cfg!(unix) {
             // The persisted non-Unix version does not identify a file after a move.
             return Err(AppError::validation_refused(
@@ -2069,6 +2082,11 @@ impl AppUseCase {
                     Some(crate::recycle_bin::RecycledMediaRowSnapshot::from_media_file(file));
                 let prepared =
                     crate::recycle_bin::prepare_reviewed_recycle(&config, &path, receipt).await?;
+                // The entry records the link's text: keep a receipt only for
+                // the link that was reviewed.
+                if is_link && !crate::recycle_bin::source_version_matches(&path, &version).await? {
+                    return Err(changed());
+                }
                 self.store_media_issue_recycle_receipt(
                     &issue.id,
                     &MediaIssueRemovalReceipt::Recycle(

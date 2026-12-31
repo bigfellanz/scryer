@@ -3221,8 +3221,15 @@ impl DownloadCopyFixture {
     /// catalogued row.
     #[cfg(unix)]
     async fn symlink_library_file(&self) -> crate::TitleMediaFile {
+        self.symlink_library_file_to(&self.copy).await
+    }
+
+    /// Make the library file a link holding `target`'s text, and return its
+    /// catalogued row.
+    #[cfg(unix)]
+    async fn symlink_library_file_to(&self, target: &Path) -> crate::TitleMediaFile {
         std::fs::remove_file(&self.library_file).unwrap();
-        link(&self.copy, &self.library_file);
+        link(target, &self.library_file);
         let media_files = &self.title.app.services.library.media_files;
         let file_id = media_files
             .insert_media_file(&InsertMediaFileInput {
@@ -3439,13 +3446,102 @@ async fn a_linked_library_file_is_not_marked_bad_without_a_bin() {
     let fixture = DownloadCopyFixture::new().await;
     let file = fixture.symlink_library_file().await;
 
-    fixture
+    let refused = fixture
         .app_without_bin()
         .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
         .await
         .expect_err("a link is not deleted for good");
 
+    assert_eq!(
+        refused.reason(),
+        Some(crate::LibraryReason::SymlinkRefused.code()),
+        "{refused:?}"
+    );
     fixture.assert_link_and_target_kept();
+}
+
+/// A bin turned off after the review does not turn the recycle into a
+/// permanent delete of the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reviewed_library_link_is_kept_when_the_bin_was_turned_off() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let issue = fixture.linked_file_issue(&file).await;
+    let preview = fixture
+        .app(None)
+        .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
+        .await
+        .expect("the link is reviewed with the bin on");
+
+    fixture
+        .app_without_bin()
+        .remove_reviewed_media_file(&issue, &file, &confirming(preview), None)
+        .await
+        .expect_err("the link was reviewed for the bin");
+
+    fixture.assert_link_and_target_kept();
+}
+
+/// Approving a report reads the link again: the file it names has to hold
+/// the reported content still.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reported_library_link_is_held_to_the_content_behind_it() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+
+    let version = app
+        .inspect_media_issue_file_held_to(&file, &issue)
+        .await
+        .expect("nothing changed since the report");
+    assert_eq!(version, issue.file_version);
+
+    std::fs::write(&fixture.copy, "synthetic replaced content").unwrap();
+    let refused = app
+        .inspect_media_issue_file_held_to(&file, &issue)
+        .await
+        .expect_err("the link names other content now");
+    assert_eq!(
+        refused.reason(),
+        Some(crate::MediaReason::SourceChangedDuringInspection.code()),
+        "{refused:?}"
+    );
+}
+
+/// A link's own version does not cover the file it names, so a snapshot
+/// compares both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_snapshot_notices_a_change_behind_the_link() {
+    let fixture = DownloadCopyFixture::new().await;
+    fixture.symlink_library_file().await;
+    let snapshot = || crate::location::resolution::library_file_snapshot(&fixture.library_file);
+
+    let before = snapshot().await.unwrap();
+    assert!(before.is_link());
+    assert!(snapshot().await.unwrap().still_holds(&before));
+
+    std::fs::write(&fixture.copy, "synthetic longer reported content").unwrap();
+    let after = snapshot().await.unwrap();
+    assert_eq!(after.version, before.version, "the link is the same");
+    assert!(!after.still_holds(&before));
+}
+
+/// Only a link to a regular file is a library file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_to_a_folder_is_not_a_library_file() {
+    let fixture = DownloadCopyFixture::new().await;
+    fixture.symlink_library_file_to(&fixture.download_dir).await;
+
+    assert!(
+        crate::location::resolution::library_file_snapshot(&fixture.library_file)
+            .await
+            .is_err()
+    );
 }
 
 /// A link that names nothing has no content to report.
@@ -3456,12 +3552,17 @@ async fn a_library_link_to_a_missing_file_is_not_marked_bad() {
     let file = fixture.symlink_library_file().await;
     std::fs::remove_file(&fixture.copy).unwrap();
 
-    fixture
+    let refused = fixture
         .app(None)
         .preview_media_file_bad_recycle(&fixture.title.user, &file.id)
         .await
         .expect_err("nothing can be read behind the link");
 
+    assert_eq!(
+        refused.reason(),
+        Some(crate::MediaReason::SourceChangedDuringInspection.code()),
+        "{refused:?}"
+    );
     assert_eq!(
         std::fs::read_link(&fixture.library_file).unwrap(),
         fixture.copy
@@ -3470,8 +3571,7 @@ async fn a_library_link_to_a_missing_file_is_not_marked_bad() {
     fixture.assert_neighbours_kept();
 }
 
-/// A link that names another file since it was reviewed is kept, and the
-/// link already placed in the bin for it is taken back out.
+/// A link that names another file since it was reviewed is kept.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_library_link_that_names_another_file_since_its_review_is_kept() {
@@ -3486,7 +3586,7 @@ async fn a_library_link_that_names_another_file_since_its_review_is_kept() {
     std::fs::remove_file(&fixture.library_file).unwrap();
     link(&replacement, &fixture.library_file);
 
-    crate::recycle_bin::execute_reviewed_link_recycle(
+    let refused = crate::recycle_bin::execute_reviewed_link_recycle(
         &config,
         &fixture.library_file,
         &prepared,
@@ -3495,6 +3595,11 @@ async fn a_library_link_that_names_another_file_since_its_review_is_kept() {
     .await
     .expect_err("the link is not the one that was reviewed");
 
+    assert_eq!(
+        refused.reason(),
+        Some(crate::delete_refusal::DeleteRefusal::PreviewStale.code()),
+        "{refused:?}"
+    );
     assert_eq!(
         std::fs::read_link(&fixture.library_file).unwrap(),
         replacement
@@ -3507,41 +3612,98 @@ async fn a_library_link_that_names_another_file_since_its_review_is_kept() {
     fixture.assert_target_kept();
 }
 
-/// A recycle that stopped with the link in the bin and in the library is
-/// finished by running it again; one that stopped after the library link was
-/// gone is finished from its receipt.
+/// A recycle that stopped after the link was moved is finished from its
+/// receipt.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_interrupted_library_link_recycle_is_finished_by_the_retry() {
-    for library_link_removed in [false, true] {
-        let fixture = DownloadCopyFixture::new().await;
-        let file = fixture.symlink_library_file().await;
-        let app = fixture.app(None);
-        let issue = fixture.linked_file_issue(&file).await;
-        let (config, prepared) = prepare_link_recycle(&app, &issue).await;
-        let payload = PathBuf::from(&prepared.recycled_path);
-        link(&fixture.copy, &payload);
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+    std::fs::rename(&fixture.library_file, &prepared.recycled_path).unwrap();
 
-        if library_link_removed {
-            std::fs::remove_file(&fixture.library_file).unwrap();
-            crate::recycle_bin::recover_reviewed_recycle(&config, &issue, &prepared, None)
-                .await
-                .expect("the link in the bin is the reported one");
-        } else {
-            crate::recycle_bin::execute_reviewed_link_recycle(
-                &config,
-                &fixture.library_file,
-                &prepared,
-                &issue.file_version,
-            )
-            .await
-            .expect("the retry takes the link already in the bin");
-        }
+    crate::recycle_bin::recover_reviewed_recycle(&config, &issue, &prepared, None)
+        .await
+        .expect("the link in the bin is the reported one");
 
-        assert!(std::fs::symlink_metadata(&fixture.library_file).is_err());
-        assert_eq!(fixture.recycled_links(), [fixture.copy.clone()]);
-        fixture.assert_target_kept();
+    assert!(std::fs::symlink_metadata(&fixture.library_file).is_err());
+    assert_eq!(fixture.recycled_links(), [fixture.copy.clone()]);
+    fixture.assert_target_kept();
+}
+
+/// A recycle entry that already holds something is never written over, and
+/// a link in it that is not the reported one does not finish the recycle.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_link_never_replaces_what_its_recycle_entry_holds() {
+    let fixture = DownloadCopyFixture::new().await;
+    let file = fixture.symlink_library_file().await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+    let other = fixture.download_dir.join("synthetic-other.mkv");
+    link(&other, Path::new(&prepared.recycled_path));
+
+    crate::recycle_bin::execute_reviewed_link_recycle(
+        &config,
+        &fixture.library_file,
+        &prepared,
+        &issue.file_version,
+    )
+    .await
+    .expect_err("the entry is taken");
+    crate::recycle_bin::recover_reviewed_recycle(&config, &issue, &prepared, None)
+        .await
+        .expect_err("the link in the bin is another one");
+
+    fixture.assert_link_and_target_kept();
+    assert_eq!(fixture.recycled_links(), [other]);
+}
+
+/// A link with a relative target keeps its text in the bin and is restored
+/// with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relative_library_link_marked_bad_is_restored_as_it_was() {
+    let fixture = DownloadCopyFixture::new().await;
+    let folder = fixture.library_file.parent().unwrap();
+    let shared = folder
+        .ancestors()
+        .find(|shared| fixture.copy.starts_with(shared))
+        .unwrap();
+    let mut target = PathBuf::new();
+    for _ in folder.strip_prefix(shared).unwrap().components() {
+        target.push("..");
     }
+    target.push(fixture.copy.strip_prefix(shared).unwrap());
+    let file = fixture.symlink_library_file_to(&target).await;
+    let app = fixture.app(None);
+    let issue = fixture.linked_file_issue(&file).await;
+    let (config, prepared) = prepare_link_recycle(&app, &issue).await;
+
+    crate::recycle_bin::execute_reviewed_link_recycle(
+        &config,
+        &fixture.library_file,
+        &prepared,
+        &issue.file_version,
+    )
+    .await
+    .expect("a relative link is recycled like any other");
+    assert!(std::fs::symlink_metadata(&fixture.library_file).is_err());
+    assert_eq!(fixture.recycled_links(), [target.clone()]);
+
+    crate::recycle_bin::restore_from_recycle(
+        Path::new(&prepared.recycled_path),
+        &fixture.library_file,
+        false,
+        crate::location::model::VerificationDepth::Full,
+    )
+    .await
+    .expect("the link is restored");
+    assert_eq!(std::fs::read_link(&fixture.library_file).unwrap(), target);
+    fixture.assert_target_kept();
 }
 
 /// The step that moves files into the bin still refuses a link.
@@ -3553,9 +3715,14 @@ async fn a_library_link_is_not_moved_as_if_it_were_a_file() {
     let app = fixture.app(None);
     let issue = fixture.linked_file_issue(&file).await;
 
-    recycle_reported_name(&app, &issue, None)
+    let refused = recycle_reported_name(&app, &issue, None)
         .await
         .expect_err("a link has its own step");
+    assert_eq!(
+        refused.reason(),
+        Some(crate::LibraryReason::SymlinkRefused.code()),
+        "{refused:?}"
+    );
 
     fixture.assert_link_and_target_kept();
     assert!(fixture.recycled_links().is_empty());

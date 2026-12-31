@@ -1034,13 +1034,8 @@ async fn pending_conflict_recycle(
     ensure_source_within_roots(config, source)?;
     ensure_recycle_root(config).await?;
     crate::location::title_folder_recovery::inspect_path(&entry, false).await?;
+    inspect_payload_location(&entry, &payload).await?;
     let manifest = read_manifest(&entry).await?.ok_or_else(invalid)?;
-    // An earlier attempt may have put the link in the entry already.
-    let inspected = match payload.parent() {
-        Some(folder) if manifest.link_target.is_some() => folder,
-        _ => payload.as_path(),
-    };
-    inspect_payload_location(&entry, inspected).await?;
     if manifest.entry_id.as_deref() != Some(&prepared.entry_id)
         || manifest.original_path != prepared.original_path
         || manifest.source_operation_id.as_deref() != Some(&prepared.source_operation_id)
@@ -1257,47 +1252,78 @@ pub(crate) async fn execute_new_conflict_recycle(
 }
 
 /// Move a reviewed library link into its reserved recycle entry and commit
-/// it. The file the link names is never opened, moved or removed. An attempt
-/// that stopped with the link in both places is finished from there.
+/// it. The link itself is renamed, in one step that never replaces, so it is
+/// never in both places; the file it names is never opened, moved or removed.
+/// A link that turns out not to be the reviewed one is moved back.
 pub(crate) async fn execute_reviewed_link_recycle(
     config: &RecycleBinConfig,
     source: &Path,
     prepared: &PreparedRecycleFile,
     expected_source_version: &str,
 ) -> AppResult<()> {
-    let changed = || {
-        AppError::validation_refused(
-            crate::delete_refusal::DeleteRefusal::PreviewStale,
-            "the reviewed link changed; it was kept",
-        )
+    let stale = |detail: &str| {
+        AppError::validation_refused(crate::delete_refusal::DeleteRefusal::PreviewStale, detail)
     };
-    let (entry, payload, manifest) = pending_conflict_recycle(config, source, prepared).await?;
-    let target = manifest.link_target_path().ok_or_else(changed)?;
-    if !crate::location::resolution::is_version_of_link_to(expected_source_version, &target) {
-        return Err(changed());
+    let (_, payload, manifest) = pending_conflict_recycle(config, source, prepared).await?;
+    if manifest.link_target.is_none()
+        || !source_version_matches(source, expected_source_version).await?
+    {
+        return Err(stale("the reviewed link changed; it was kept"));
     }
-    let in_bin = recycled_link_target(source, &target);
-    let placed = place_link(&in_bin, &payload).await?;
-    if placed == LinkPlaced::Occupied && !holds_recycled_link(&entry, &payload, &in_bin).await? {
-        return Err(changed());
-    }
-    // Read last: what is removed is the link that was reviewed.
-    let still_reviewed = source_version_matches(source, expected_source_version).await;
-    if !matches!(still_reviewed, Ok(true)) {
-        if placed == LinkPlaced::Placed {
-            let _ = Disk::process().remove(&payload, Remove::File).await;
+    let disk = Disk::process();
+    match disk.move_onto_free_name(source, &payload).await {
+        Ok(FreeNameMove::Moved) => {}
+        Err(error) => {
+            return Err(AppError::validation_refused(
+                crate::MediaReason::RecycleFailed,
+                format!(
+                    "the reviewed link could not be moved without overwriting: {}",
+                    error.words()
+                ),
+            ));
         }
-        return Err(still_reviewed.err().unwrap_or_else(changed));
+        Ok(FreeNameMove::NotOffered) => {
+            return Err(AppError::validation_refused(
+                crate::MediaReason::RecycleFailed,
+                "this filesystem does not support exclusive recycling",
+            ));
+        }
     }
-    remove_recycled_library_link(source).await?;
-    finish_conflict_recycle(config, prepared).await
+    let committed = match holds_reviewed_link(&manifest, &payload, expected_source_version).await {
+        Ok(true) => finish_conflict_recycle(config, prepared).await,
+        Ok(false) => Err(stale("the link changed during the recycle move")),
+        Err(error) => Err(error),
+    };
+    let Err(error) = committed else {
+        return Ok(());
+    };
+    let kept = match disk.move_onto_free_name(&payload, source).await {
+        Ok(FreeNameMove::Moved) => "the link was put back".to_string(),
+        Ok(FreeNameMove::NotOffered) => {
+            "it could not be put back and is kept in the recycle bin".to_string()
+        }
+        Err(rollback) => format!(
+            "it could not be put back and is kept in the recycle bin: {}",
+            rollback.words()
+        ),
+    };
+    Err(match error {
+        AppError::Repository(detail) => AppError::Repository(format!("{detail}; {kept}")),
+        error => stale(&format!("{error}; {kept}")),
+    })
 }
 
-/// Whether the entry's payload is a link with `target`'s text.
-async fn holds_recycled_link(entry: &Path, payload: &Path, target: &Path) -> AppResult<bool> {
-    let payload = recycled_link_payload_path(entry, payload.to_path_buf()).await?;
-    let held = Disk::process().read_link(&payload).await;
-    Ok(held.map_err(repository)? == target)
+/// Whether the link at `payload` is the reviewed one and the one its entry
+/// records. A rename keeps a link's text and time.
+async fn holds_reviewed_link(
+    manifest: &RecycleManifest,
+    payload: &Path,
+    reviewed_version: &str,
+) -> AppResult<bool> {
+    let held = Disk::process().read_link(payload).await;
+    let held = held.map_err(repository)?;
+    Ok(manifest.link_target_path().as_deref() == Some(held.as_path())
+        && source_version_matches(payload, reviewed_version).await?)
 }
 
 async fn reviewed_recycle_identity_matches(
@@ -1352,14 +1378,11 @@ pub(crate) async fn recover_reviewed_recycle(
             "the recycle receipt no longer matches the reviewed file",
         ));
     }
-    // A link in the bin has its own time and holds no bytes: its text is all
-    // there is to compare.
+    // A link holds no bytes: its text and time are all there is to compare.
     let manifest = read_manifest(&entry).await?;
-    if let Some(target) = manifest.and_then(|manifest| manifest.link_target_path()) {
-        if !crate::location::resolution::is_version_of_link_to(&issue.file_version, &target)
-            || !holds_recycled_link(&entry, &payload, &recycled_link_target(&original, &target))
-                .await?
-        {
+    if let Some(manifest) = manifest.filter(|manifest| manifest.link_target.is_some()) {
+        let payload = recycled_link_payload_path(&entry, payload).await?;
+        if !holds_reviewed_link(&manifest, &payload, &issue.file_version).await? {
             return Err(AppError::validation_refused(
                 crate::delete_refusal::DeleteRefusal::PreviewStale,
                 "the recycled link no longer matches the reviewed link",
@@ -1838,26 +1861,16 @@ async fn recycle_link_to_destination(
     recycled_path: &Path,
     target: &Path,
 ) -> AppResult<()> {
-    let in_bin = recycled_link_target(source_path, target);
+    let in_bin = match source_path.parent() {
+        Some(parent) if !target.is_absolute() => parent.join(target),
+        _ => target.to_path_buf(),
+    };
     if place_link(&in_bin, recycled_path).await? == LinkPlaced::Occupied {
         return Err(AppError::Repository(format!(
             "recycle payload {} is already taken",
             recycled_path.display()
         )));
     }
-    remove_recycled_library_link(source_path).await
-}
-
-/// The text a library link with `target`'s text has in the bin, where it
-/// names the same file.
-fn recycled_link_target(source_path: &Path, target: &Path) -> PathBuf {
-    match source_path.parent() {
-        Some(parent) if !target.is_absolute() => parent.join(target),
-        _ => target.to_path_buf(),
-    }
-}
-
-async fn remove_recycled_library_link(source_path: &Path) -> AppResult<()> {
     let removed = Disk::process().remove(source_path, Remove::File).await;
     removed.map(|_| ()).map_err(|error| {
         AppError::Repository(format!(
