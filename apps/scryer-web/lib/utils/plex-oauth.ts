@@ -86,7 +86,6 @@ function openPlexPopup(): Window {
       "Unable to open the Plex login window. Allow popups and try again.",
     );
   }
-  isolatePlexPopup(popup);
   popup.focus();
   return popup;
 }
@@ -196,6 +195,9 @@ export async function authenticateWithPlexPin(): Promise<string> {
       "context[device][layout]": "desktop",
       code: pin.code,
     })}`;
+    // Clear the opener after navigating, not before: in a sandboxed frame,
+    // WebKit refuses to navigate a popup whose opener is already gone.
+    isolatePlexPopup(popup);
     return await pollPlexPin(pin.id, headers, Date.now() + PLEX_PIN_TIMEOUT_MS);
   } finally {
     popup.close();
